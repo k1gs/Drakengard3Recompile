@@ -83,8 +83,18 @@ static u16 read_word(int offset)
     return vm_read16(0x104 + 2 * offset);
 }
 
+static u16 read_buttons(void)
+{
+    /* Read both halves of the same guest packet. */
+    u16 digital1 = read_word(CELL_PAD_BTN_OFFSET_DIGITAL1);
+    u16 digital2 = vm_read16(0x104 + 2 * CELL_PAD_BTN_OFFSET_DIGITAL2);
+    return (u16)(digital1 | (digital2 << 8));
+}
+
 int port_check_gamepad(void)
 {
+    PAD_CHECK(!port_input_flag_enabled(NULL) && !port_input_flag_enabled(""));
+    PAD_CHECK(!port_input_flag_enabled("0") && port_input_flag_enabled("1"));
     PAD_CHECK(port_pad_axis(-32768) == 0);
     PAD_CHECK(port_pad_axis(32767) == 255);
     PAD_CHECK(port_pad_axis(0) == 128);
@@ -108,6 +118,8 @@ int port_check_gamepad(void)
     SDL_Joystick* flight = attach("Flight stick", 0x1234, 1, 0);
     SDL_Joystick* pad = attach("Test positional controller", 0x1234, 2, 1);
     wait_state(0, 1, 0);
+    /* An idle pad must stay neutral across two full 240-poll autopress cycles. */
+    for (unsigned poll = 0; poll < 480; ++poll) PAD_CHECK(read_buttons() == 0);
     static const u16 buttons[] = {
         CELL_PAD_CTRL_CROSS, CELL_PAD_CTRL_CIRCLE, CELL_PAD_CTRL_SQUARE, CELL_PAD_CTRL_TRIANGLE,
         CELL_PAD_CTRL_SELECT, 0, CELL_PAD_CTRL_START, CELL_PAD_CTRL_L3, CELL_PAD_CTRL_R3,
@@ -118,8 +130,7 @@ int port_check_gamepad(void)
         if (!buttons[b]) continue;
         PAD_CHECK(SDL_JoystickSetVirtualButton(pad, b, 1) == 0);
         wait_state(0, 1, buttons[b]);
-        PAD_CHECK((read_word(CELL_PAD_BTN_OFFSET_DIGITAL1) |
-               (read_word(CELL_PAD_BTN_OFFSET_DIGITAL2) << 8)) == buttons[b]);
+        PAD_CHECK(read_buttons() == buttons[b]);
         PAD_CHECK(SDL_JoystickSetVirtualButton(pad, b, 0) == 0);
         wait_state(0, 1, 0);
     }

@@ -6,6 +6,7 @@ def prepare(sdk, output):
     source = sdk / 'libs/input/cellPad.c'
     text = source.read_text(encoding='utf-8')
     changes = (
+        ('#include "cellPad.h"', '#include "cellPad.h"\n#include "runtime/input_flags.h"'),
         ('    /* Digital buttons. hs->buttons packs',
          '    extern unsigned port_movie_skip_button(void);\n'
          '    const unsigned movie_start = port_movie_skip_button();\n'
@@ -16,12 +17,19 @@ def prepare(sdk, output):
          '        { VK_BACK, CELL_PAD_CTRL_CIRCLE },\n'
          '        { VK_RETURN, CELL_PAD_CTRL_START },'),
         ('if (!s_host_state[0].connected) pad_poll_keyboard();',
-         'if (!s_host_state[0].connected || getenv("PORT_KEYBOARD_ONLY")) pad_poll_keyboard();'),
+         'if (!s_host_state[0].connected || port_input_flag_enabled(getenv("PORT_KEYBOARD_ONLY"))) pad_poll_keyboard();'),
+        ('s_st = e ? 1 : 0;\n        if (e)', 's_st = e && *e;\n        if (s_st)'),
     )
     for old, new in changes:
         if text.count(old) != 1:
             raise ValueError('Pinned input anchor changed: ' + old)
         text = text.replace(old, new)
+    for flag in ('PAD_AUTOPRESS', 'YDKJ_INJECT_PAD', 'PAD_NO_KEYBOARD', 'PAD_ALWAYS_CHANGE'):
+        value = f'getenv("{flag}")'
+        old = f'{value} ? 1 : 0'
+        if text.count(old) != 1:
+            raise ValueError('Pinned input flag changed: ' + flag)
+        text = text.replace(old, f'port_input_flag_enabled({value})')
     # The Windows keyboard fallback must also be available with SDL input.
     begin = text.index('/* Keyboard fallback for port 0.')
     end = text.index('static void pad_poll_xinput(void)', begin)

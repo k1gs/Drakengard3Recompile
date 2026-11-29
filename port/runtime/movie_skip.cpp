@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include "input_flags.h"
 
 extern "C" int port_check_movie_detection();
 extern "C" int port_check_window_input();
@@ -13,7 +14,7 @@ std::atomic<ULONGLONG> movie_since{0}, last_movie_frame{0}, last_pulse{0};
 
 bool enabled()
 {
-    static const bool value = std::getenv("PORT_SKIP_MOVIES") != nullptr;
+    static const bool value = port_input_flag_enabled(std::getenv("PORT_SKIP_MOVIES"));
     return value;
 }
 
