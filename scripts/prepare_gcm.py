@@ -437,15 +437,26 @@ static void port_fifo_wrap_reset(void) { memset(&port_fifo_wrap,0,sizeof(port_fi
     for anchor, replacement in (
         ("        u32 type = w >> 29;",
          "        if (port_zpass_report_count && !port_gcm_continues_reports(w, s_state.primitive_type))\n"
-         "            port_gcm_finish_reports();\n"
+         "            port_gcm_finish_before(w);\n"
          "        u32 type = w >> 29;"),
         ("port_gcm_report_method(m, method_value);", "port_gcm_process_report(m, method_value, count == 1);"),
-        ("    /* Walker watchdog.", "    port_gcm_finish_reports();\n\n    /* Walker watchdog."),
+        ("    /* Walker watchdog.", "    port_gcm_finish_before(UINT32_MAX);\n\n    /* Walker watchdog."),
+        ("    AcquireSRWLockExclusive(&s_gcm_fifo_lock);\n    gcm_rsx_process_fifo_unlocked();",
+         "    PortFifoPhase previous = port_fifo_enter(PORT_FIFO_LOCK);\n"
+         "    AcquireSRWLockExclusive(&s_gcm_fifo_lock);\n    port_fifo_leave(previous);\n"
+         "    gcm_rsx_process_fifo_unlocked();"),
+        ("                    rsx_process_method(&s_state, m, method_value);",
+         "                    PortFifoPhase previous = PORT_FIFO_OUTSIDE;\n"
+         "                    if (m == NV4097_DRAW_INDEX_ARRAY || m == NV4097_DRAW_ARRAYS)\n"
+         "                        previous = port_fifo_enter(PORT_FIFO_DRAW);\n"
+         "                    rsx_process_method(&s_state, m, method_value);\n"
+         "                    port_fifo_leave(previous);"),
     ):
         if text.count(anchor) != 1:
             raise ValueError("FIFO report boundary changed: " + anchor)
         text = text.replace(anchor, replacement)
     text = prepare_display_queue(text, source, sdk, output)
+    text = '#include "runtime/fifo_profile.h"\n' + text
     text += '\n#include "checks/zpass_readers.inc"\n'
     target=output/'cellGcmSys_compat.c'
     if not target.exists() or target.read_text(encoding='utf-8')!=text:

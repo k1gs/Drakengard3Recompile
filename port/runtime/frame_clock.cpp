@@ -1,5 +1,6 @@
 // Owns D3D12 presentation, FIFO draining and guest vblank/flip pacing.
 #include "host.h"
+#include "fifo_profile.h"
 #include "video_mode.h"
 #include "overlay_window.h"
 #include "cellGcmSys.h"
@@ -62,7 +63,9 @@ static DWORD WINAPI frame_clock(LPVOID)
 
     unsigned last_flip = 0;
     ULONGLONG next_tick = GetTickCount64();
-    const bool profile = getenv("PORT_CLOCK_PROFILE") != nullptr;
+    const char *fifo_setting = getenv("PORT_FIFO_PROFILE");
+    const bool fifo_profile = fifo_setting && atoi(fifo_setting) != 0;
+    const bool profile = fifo_profile || getenv("PORT_CLOCK_PROFILE") != nullptr;
     auto seconds = []()
     {
         LARGE_INTEGER q, f;
@@ -75,7 +78,9 @@ static DWORD WINAPI frame_clock(LPVOID)
     auto walk = [&]()
     {
         double t = profile ? seconds() : 0;
+        if (fifo_profile) port_fifo_profile_begin();
         cellGcm_rsx_process_fifo();
+        if (fifo_profile) port_fifo_profile_end();
         if (profile)
         {
             drain += seconds() - t;
@@ -172,6 +177,7 @@ static DWORD WINAPI frame_clock(LPVOID)
         if (profile && seconds() - window >= 3)
         {
             port_gcm_trace_progress();
+            if (fifo_profile) port_fifo_profile_print(presents);
             double elapsed = seconds() - window;
             fprintf(stderr,
                     "[clock-perf] wall=%.3f idle=%.3f drain=%.3f/%u present=%.3f/%u other=%.3f\n",

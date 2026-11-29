@@ -79,6 +79,62 @@ int port_check_defer_gpu_report(u32 slot)
     return port_gcm_defer_report(slot);
 }
 
+int port_check_zpass_index_header(u32 header, u32 primitive)
+{
+    return port_gcm_continues_reports(header, primitive);
+}
+
+typedef struct {
+    u32 calls;
+    u32 first[3], count[3];
+    int triangles;
+} PortIndexPacketWitness;
+
+static void port_observe_index_packet(void* context, u32 primitive, u32 first, u32 count)
+{
+    PortIndexPacketWitness* observed = context;
+    if (observed->calls < 3) {
+        observed->first[observed->calls] = first;
+        observed->count[observed->calls] = count;
+    }
+    ++observed->calls;
+    observed->triangles &= primitive == RSX_PRIMITIVE_TRIANGLES;
+}
+
+int port_check_zpass_index_packet(void)
+{
+    const u32 fifo = 0x40000000u;
+    port_gcm_contract_begin(fifo);
+    PortIndexPacketWitness observed = {0};
+    observed.triangles = 1;
+    rsx_backend backend = {0};
+    backend.userdata = &observed;
+    backend.draw_indexed = port_observe_index_packet;
+    rsx_set_backend(&backend);
+
+    const u32 words[] = {
+        (1u << 18) | NV4097_SET_BEGIN_END, RSX_PRIMITIVE_TRIANGLES,
+        0x40081824u, (251u << 24) | 7u, (35u << 24) | 259u,
+        0x00081824u, (2u << 24) | 401u, (5u << 24) | 404u,
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(*words); ++i)
+        vm_write32(fifo + 4 * i, words[i]);
+    vm_write32(GCM_CONTROL_GUEST_ADDR, 20);
+    cellGcm_rsx_process_fifo();
+    int first_pair = port_gcm_contract_get() == 20 && observed.calls == 2;
+    vm_write32(GCM_CONTROL_GUEST_ADDR, sizeof(words));
+    cellGcm_rsx_process_fifo();
+    rsx_set_backend(NULL);
+    int ok = first_pair && observed.calls == 3 && observed.triangles &&
+             port_gcm_contract_get() == sizeof(words) &&
+             observed.first[0] == 7 && observed.count[0] == 252 &&
+             observed.first[1] == 259 && observed.count[1] == 36 &&
+             observed.first[2] == 401 && observed.count[2] == 3;
+    fprintf(stderr, "[compat-check] indexed FIFO repeated and incrementing packets draws=%u %s\n",
+            observed.calls, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 void port_check_finish_gpu_reports(void)
 {
     port_gcm_finish_reports();

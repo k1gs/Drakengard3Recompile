@@ -1038,6 +1038,20 @@ static int off_rt_get(''')
     text=prepare_queue_fence(text)
     text=prepare_texture_gamma.renderer(text)
     text=prepare_index_upload(text)
+    text='#include "runtime/fifo_profile.h"\n'+text
+    replace('static void render_frame(void)\n{', '''static void render_frame_commands(void);
+static void render_frame(void)
+{
+    PortFifoPhase previous = port_fifo_enter(PORT_FIFO_RENDER);
+    render_frame_commands();
+    port_fifo_leave(previous);
+}
+
+static void render_frame_commands(void)
+{''')
+    call = '                    port_prepare_texture_slots(dr,d,dr->texture_samples,port_resolve_texture_unit,port_null_texture_unit);'
+    replace(call, '                    PortFifoPhase texture_phase = port_fifo_enter(PORT_FIFO_TEXTURES);\n'
+            + call + '\n                    port_fifo_leave(texture_phase);')
     text=resolve_local_includes(text, source, sdk)
     target=output/'rsx_d3d12_backend_compat.c'
     if not target.exists() or target.read_text(encoding='utf-8')!=text:

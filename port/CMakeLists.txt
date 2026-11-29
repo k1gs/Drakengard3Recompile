@@ -261,6 +261,7 @@ endif()
 # Handwritten code is grouped by responsibility; generated code stays local.
 set(PORT_RUNTIME_SOURCES
     runtime/frame_clock.cpp
+    runtime/fifo_profile.cpp
     runtime/video_mode.cpp
     runtime/overlay_window.cpp
     runtime/movie_skip.cpp

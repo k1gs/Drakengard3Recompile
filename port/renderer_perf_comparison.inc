@@ -49,6 +49,8 @@ static void port_arm_upload_verification(const char** trigger, u32* remaining)
 static void port_update_perf_comparisons(void)
 {
     extern void port_gcm_set_zpass_compare_mode(int enabled);
+    extern void port_gcm_set_zpass_packet_mode(int enabled);
+    static PortPerfComparison packets = {NULL, -1};
     static PortPerfComparison zpass = {NULL, -1}, indices = {NULL, -1}, expansion = {NULL, -1};
     static PortPerfComparison queue = {NULL, -1};
     static PortPerfComparison upload = {NULL, -1};
@@ -58,6 +60,7 @@ static void port_update_perf_comparisons(void)
     port_finish_vertex_attribute_verification();
     if (!initialized) {
         zpass.trigger = getenv("PORT_ZPASS_COMPARE_TRIGGER");
+        packets.trigger = getenv("PORT_ZPASS_PACKET_COMPARE_TRIGGER");
         indices.trigger = getenv("PORT_VERTEX_COMPARE_TRIGGER");
         expansion.trigger = getenv("PORT_VERTEX_EXPAND_COMPARE_TRIGGER");
         queue.trigger = getenv("PORT_QUEUE_FENCE_COMPARE_TRIGGER");
@@ -69,6 +72,8 @@ static void port_update_perf_comparisons(void)
     }
     int reports_mode = port_next_compare_mode(&zpass, "ZPASS-compare");
     if (reports_mode >= 0) port_gcm_set_zpass_compare_mode(reports_mode);
+    int packet_mode = port_next_compare_mode(&packets, "ZPASS-packets");
+    if (packet_mode >= 0) port_gcm_set_zpass_packet_mode(packet_mode);
     int index_mode = port_next_compare_mode(&indices, "VP-index-compare");
     if (index_mode >= 0) port_use_local_index_base = index_mode;
     int expansion_mode = port_next_compare_mode(&expansion, "VP-expand-compare");

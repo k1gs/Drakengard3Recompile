@@ -385,6 +385,7 @@ static u32 port_index_vertices(const rsx_state* state, u32 first, u32 count,
                                VPSlot* vertices, u32* indices, u32 base_vertex,
                                const PortVertexInputs* inputs, unsigned stride_slots)
 {
+    const PortFifoPhase previous = port_fifo_enter(PORT_FIFO_VERTICES);
     PortIndexedVertices cache;
     port_setup_indexed_vertices(&cache, state, inputs);
     cache.stride_slots = stride_slots;
@@ -400,5 +401,6 @@ static u32 port_index_vertices(const rsx_state* state, u32 first, u32 count,
         port_index_vertex(&cache, state, index, vertices, base_vertex, &written, &destination[k]);
     }
     if (destination == packet_indices) memcpy(indices, packet_indices, count * sizeof(*indices));
+    port_fifo_leave(previous);
     return written;
 }

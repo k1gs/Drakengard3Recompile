@@ -7,7 +7,7 @@ extern void port_renderer_zpass_enable(u32,u32);
 extern int port_renderer_zpass_read(u32*);
 extern unsigned port_zpass_report_count;
 extern int port_renderer_defer_zpass(u32 slot);
-extern int port_renderer_can_extend_zpass(void);
+extern int port_renderer_can_extend_zpass(u32 draw_words);
 extern void port_renderer_finish_zpass_reports(void);
 
 /* The local report DMA object is a 32 KiB window of 16-byte guest records.
@@ -23,10 +23,16 @@ static SRWLOCK port_report_table_lock = SRWLOCK_INIT;
 /* A returned pointer can outlive a FIFO walk, and can alias adjacent slots. */
 static int port_report_pointer_exposed;
 static volatile LONG port_zpass_compare_override = -1;
+static volatile LONG port_zpass_multiword = 1;
 
 void port_gcm_set_zpass_compare_mode(int enabled)
 {
     InterlockedExchange(&port_zpass_compare_override, enabled);
+}
+
+void port_gcm_set_zpass_packet_mode(int enabled)
+{
+    InterlockedExchange(&port_zpass_multiword, enabled);
 }
 
 static void port_gcm_report_publish(u32 index,u64 timestamp,u32 samples)
@@ -91,6 +97,14 @@ static void port_gcm_finish_reports(void)
     }
 }
 
+static void port_gcm_finish_before(u32 header)
+{
+    if (!port_zpass_report_count) return;
+    const uint64_t start = port_fifo_current_phase != PORT_FIFO_OUTSIDE ? port_fifo_profile_ticks() : 0;
+    port_gcm_finish_reports();
+    if (start) port_fifo_profile_report_boundary(header, start);
+}
+
 /* These packets only set vertex inputs or issue independent indexed VP
  * draws in the same pass. Finish before any copy, semaphore, target change,
  * callback, control-flow instruction or unrecognised packet. */
@@ -99,14 +113,18 @@ static int port_gcm_continues_reports(u32 header, u32 primitive)
     const u32 count = (header >> 18) & 0x7ffu;
     const u32 method = header & 0x1ffcu;
     const u32 type = header >> 29;
-    if ((type != 0 && type != 2) || (header & 0xE003u) || !count)
+    if ((type != 0 && type != 2) || (header & 0x3E003u) || !count)
         return 0;
+    /* Non-incrementing packets repeat DRAW_INDEX_ARRAY for every argument.
+     * An incrementing multiword packet also reaches different methods. */
+    if (method == NV4097_DRAW_INDEX_ARRAY)
+        return (count == 1 || (type == 2 && port_zpass_multiword)) &&
+               primitive == RSX_PRIMITIVE_TRIANGLES &&
+               port_renderer_can_extend_zpass(count);
     if (count == 2 && type == 0 && method == NV4097_SET_INDEX_ARRAY_ADDRESS)
         return 1;
     if (count != 1)
         return 0;
-    if (method == NV4097_DRAW_INDEX_ARRAY)
-        return primitive == RSX_PRIMITIVE_TRIANGLES && port_renderer_can_extend_zpass();
     if ((method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET && method < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 64) ||
         (method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT && method < NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 64))
         return 1;

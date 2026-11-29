@@ -159,8 +159,31 @@ int port_check_stencil_gpu(void)
     const u32 next_slots[] = {17, 18, 18};
     const u32 first_query_draw = s_d3d.draw_count;
     port_gcm_report_method(0x17CC, 1);
+    extern int port_check_zpass_index_header(u32 header, u32 primitive);
+    const u32 triangle = RSX_PRIMITIVE_TRIANGLES;
+    /* A real pending report, followed by a clear and the two-word packet
+     * used by the chapter's visibility meshes. */
+    const u32 indexed_pair = 0x40081824u;
+    int packet_ok = !port_check_zpass_index_header(indexed_pair, triangle);
     for (unsigned group = 0; group < 3; ++group) {
         port_gcm_report_method(0x17C8, 1);
+        if (group == 0) {
+            const u32 saved_offset = s_d3d.vp_vb_offset;
+            const u32 saved_draws = s_d3d.draw_count;
+            packet_ok &= port_check_zpass_index_header(indexed_pair, triangle) &&
+                         !port_check_zpass_index_header(0x00081824u, triangle) &&
+                         !port_check_zpass_index_header(indexed_pair | 0x2000u, triangle) &&
+                         !port_check_zpass_index_header(indexed_pair, RSX_PRIMITIVE_TRIANGLE_STRIP) &&
+                         !port_check_zpass_index_header(0x0004006Cu, triangle);
+            s_d3d.draw_count = MAX_DRAWS - 1;
+            packet_ok &= !port_check_zpass_index_header(indexed_pair, triangle);
+            s_d3d.draw_count = saved_draws;
+            s_d3d.vp_vb_offset = (MAX_VERTICES - 512u) * (16 * 4 * sizeof(float));
+            packet_ok &= port_check_zpass_index_header(indexed_pair, triangle);
+            ++s_d3d.vp_vb_offset;
+            packet_ok &= !port_check_zpass_index_header(indexed_pair, triangle);
+            s_d3d.vp_vb_offset = saved_offset;
+        }
         for (unsigned i = 0; i < (group == 2 ? 2u : 1u); ++i) {
             D3D12DrawRecord *draw = &s_d3d.draws[s_d3d.draw_count++];
             draw->is_vp = 1;
@@ -221,7 +244,8 @@ int port_check_stencil_gpu(void)
     const int readers_ok = port_check_zpass_reader_visibility();
     fprintf(stderr,"[compat-check] ZPASS batched reports=4 slots=16,17,18,18 samples=%u,%u,%u\n",
             samples,rejected_samples,overwritten_samples);
-    ok=query_count==7 && samples==4 && rejected_samples==0 && overwritten_samples==8 &&
+    fprintf(stderr,"[compat-check] ZPASS indexed packet, epoch and capacity guards=%d\n",packet_ok);
+    ok=packet_ok && query_count==7 && samples==4 && rejected_samples==0 && overwritten_samples==8 &&
         cleared==0 && retained==4 && main_ignored==4 && report_dma && readers_ok;
     for(unsigned y=0;y<4;y++) {
         for(unsigned x=0;x<9;x++) {

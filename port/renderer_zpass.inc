@@ -56,15 +56,16 @@ int port_renderer_defer_zpass(u32 slot)
     return 1;
 }
 
-int port_renderer_can_extend_zpass(void)
+int port_renderer_can_extend_zpass(u32 draw_words)
 {
-    /* A DRAW_INDEX_ARRAY word uploads at most 256 triangle vertices of 16
-     * float4 attributes. A full vertex buffer or record array requires a new
-     * submission before reading this draw. */
-    return port_zpass_report_count &&
+    /* Each word may need a separate draw record and 256 logical VB/IB slots.
+     * Reserve against the full-input stride even when the shader reads less. */
+    const u64 stride = 16 * 4 * sizeof(float);
+    const u64 required = (u64)draw_words * 256 * stride;
+    return draw_words && port_zpass_report_count &&
            port_zpass_reports[port_zpass_report_count - 1].epoch != port_zpass_epoch &&
-           s_d3d.draw_count < MAX_DRAWS &&
-           s_d3d.vp_vb_offset <= (u64)(MAX_VERTICES - 256) * (16 * 4 * sizeof(float));
+           s_d3d.draw_count <= MAX_DRAWS && draw_words <= MAX_DRAWS - s_d3d.draw_count &&
+           s_d3d.vp_vb_offset + required <= (u64)MAX_VERTICES * stride;
 }
 
 void port_renderer_zpass_clear(void)

@@ -46,7 +46,7 @@ static u64 port_queue_cover_tail(void)
     return s_d3d.queue_ticket;
 }
 
-static HRESULT port_wait_queue_ticket(u64 ticket)
+static HRESULT port_wait_queue_ticket_impl(u64 ticket)
 {
     if (!ticket) return S_OK;
     u64 completed = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
@@ -73,6 +73,14 @@ static HRESULT port_wait_queue_ticket(u64 ticket)
     }
     if (start) port_queue_stats.wait_seconds += perf_now() - start;
     return S_OK;
+}
+
+static HRESULT port_wait_queue_ticket(u64 ticket)
+{
+    const PortFifoPhase previous = port_fifo_enter(PORT_FIFO_FENCE);
+    HRESULT hr = port_wait_queue_ticket_impl(ticket);
+    port_fifo_leave(previous);
+    return hr;
 }
 
 static void wait_for_gpu(void)
