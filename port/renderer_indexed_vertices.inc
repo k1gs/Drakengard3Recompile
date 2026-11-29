@@ -3,11 +3,14 @@
  * repeated index. Check the actual guest bytes even on an index hit. */
 enum { PORT_VERTEX_CACHE_SLOTS = 32 };
 
+typedef void (*PortVertexDecoder)(const u8* source, float out[4]);
+
 typedef struct {
     u32 attribute;
     u32 components;
     u32 bytes;
     u32 snapshot_offset;
+    PortVertexDecoder decode;
 } PortVertexField;
 
 typedef struct {
@@ -54,6 +57,72 @@ static u32 port_vertex_layout_offset(const rsx_vertex_attrib* attr)
     return !(attr->offset & 0x80000000u) && attr->frequency <= 1 ? attr->offset : UINT32_MAX;
 }
 
+/* A draw fixes the format and component count. These small readers touch only
+ * the supplied lanes, so immediate register values survive a partial array. */
+static void port_vertex_float2(const u8* src, float out[4])
+{
+    out[0] = port_rsx_rd_bef(src);
+    out[1] = port_rsx_rd_bef(src + 4);
+}
+
+static void port_vertex_float3(const u8* src, float out[4])
+{
+    port_vertex_float2(src, out);
+    out[2] = port_rsx_rd_bef(src + 8);
+}
+
+static void port_vertex_float4(const u8* src, float out[4])
+{
+    port_vertex_float3(src, out);
+    out[3] = port_rsx_rd_bef(src + 12);
+}
+
+static void port_vertex_half2(const u8* src, float* out)
+{
+    out[0] = port_rsx_rd_half_be(src);
+    out[1] = port_rsx_rd_half_be(src + 2);
+}
+
+static void port_vertex_half4(const u8* src, float out[4])
+{
+    port_vertex_half2(src, out);
+    port_vertex_half2(src + 4, out + 2);
+}
+
+static void port_vertex_unorm8x4(const u8* src, float out[4])
+{
+    for (unsigned i = 0; i < 4; ++i) out[i] = (float)src[i] / 255.0f;
+}
+
+static void port_vertex_uint8x4(const u8* src, float out[4])
+{
+    for (unsigned i = 0; i < 4; ++i) out[i] = (float)src[i];
+}
+
+static PortVertexDecoder port_vertex_decoder(u32 type, u32 components)
+{
+    switch (type) {
+    case 2:
+        if (components == 2) return port_vertex_float2;
+        if (components == 3) return port_vertex_float3;
+        if (components == 4) return port_vertex_float4;
+        break;
+    case 3:
+        if (components == 2) return port_vertex_half2;
+        if (components == 4) return port_vertex_half4;
+        break;
+    case 4:
+        if (components == 4) return port_vertex_unorm8x4;
+        break;
+    case 6:
+        return port_decode_cmp_vertex;
+    case 7:
+        if (components == 4) return port_vertex_uint8x4;
+        break;
+    }
+    return NULL;
+}
+
 static void port_begin_indexed_vertices(PortIndexedVertices* cache, const rsx_state* state)
 {
     unsigned field_count = 0;
@@ -74,6 +143,7 @@ static void port_begin_indexed_vertices(PortIndexedVertices* cache, const rsx_st
         field->components = port_vertex_components(attr);
         field->bytes = port_vertex_input_bytes(attr->type, field->components);
         field->snapshot_offset = 0;
+        field->decode = port_fast_vertex_expansion ? port_vertex_decoder(attr->type, field->components) : NULL;
     }
 
     u32 snapshot_offset = 0;
@@ -118,8 +188,12 @@ static void port_decode_vertex_field(const rsx_state* state, const PortVertexFie
                                      PortDecodedVertex* vertex)
 {
     unsigned attr = field->attribute;
-    port_decode_attrib(&state->vertex_attribs[attr], attr, field->components,
-                       vertex->source + field->snapshot_offset, vertex->decoded[attr].v);
+    const u8* source = vertex->source + field->snapshot_offset;
+    float* out = vertex->decoded[attr].v;
+    if (field->decode)
+        field->decode(source, out);
+    else
+        port_decode_attrib(&state->vertex_attribs[attr], attr, field->components, source, out);
 }
 
 static unsigned port_expand_vertex(PortIndexedVertices* cache, const rsx_state* state,

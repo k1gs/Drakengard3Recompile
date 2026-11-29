@@ -881,8 +881,10 @@ int port_check_renderer_options(void)
     text=prepare_rt_layouts(text)
     replace('    int   is_clear;', '    u64   zpass_epoch;\n    int   is_clear;')
     zpass=(Path(__file__).resolve().parents[1]/'port/renderer_zpass.inc').read_text(encoding='utf-8')
+    replace('#include <d3dcompiler.h>', '#include <d3dcompiler.h>\n#include "renderer_shader_work.inc"')
     replace('            port_emit_texture_perf_window();',
-            '            port_emit_texture_perf_window();\n            port_zpass_emit_perf();\n            port_update_perf_comparisons();')
+            '            port_emit_texture_perf_window();\n            port_zpass_emit_perf();\n'
+            '            port_emit_shader_work();\n            port_update_perf_comparisons();')
     replace('static void port_rt_storage_release(void)\n{',
             '#include "renderer_perf_comparison.inc"\n' + zpass + '\nstatic void port_rt_storage_release(void)\n{')
     for record, count in (('dr->', 3), ('s_d3d.draws[s_d3d.draw_count].', 2)):

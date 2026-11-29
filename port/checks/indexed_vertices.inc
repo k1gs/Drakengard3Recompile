@@ -173,6 +173,47 @@ static int port_check_local_vertex_wrap(rsx_state* state)
     return out[0].v[3] == 0x5a && out[1].v[0] == 0x42;
 }
 
+/* Put the final source byte next to an inaccessible page. A three-float
+ * position and a pair of halfs may end at the last byte of a guest mapping. */
+static int port_check_vertex_decoders(void)
+{
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    u8* allocation = VirtualAlloc(NULL, 2 * info.dwPageSize, MEM_RESERVE, PAGE_NOACCESS);
+    if (!allocation) return 0;
+    int ok = VirtualAlloc(allocation, info.dwPageSize, MEM_COMMIT, PAGE_READWRITE) != NULL;
+    static const u32 immediate[] = {0x7fc01234, 0x80000000, 0xff800000, 0x3f99999a};
+    for (u32 type = 1; ok && type <= 7; ++type) {
+        for (u32 lanes = 1; ok && lanes <= 4; ++lanes) {
+            PortVertexDecoder decode = port_vertex_decoder(type, lanes);
+            if (!decode) continue;
+            rsx_vertex_attrib attr = {0};
+            attr.type = type;
+            attr.size = lanes;
+            u32 bytes = port_vertex_input_bytes(type, lanes);
+            u8* src = allocation + info.dwPageSize - bytes;
+            for (u32 bits = 0; bits <= UINT16_MAX; ++bits) {
+                for (u32 i = 0; i < bytes; i += 2) {
+                    u16 word = (u16)(bits + 0x371b * i);
+                    src[i] = (u8)(word >> 8);
+                    src[i + 1] = (u8)word;
+                }
+                float expected[4], actual[4];
+                memcpy(expected, immediate, sizeof(expected));
+                memcpy(actual, immediate, sizeof(actual));
+                port_decode_attrib(&attr, 0, lanes, src, expected);
+                decode(src, actual);
+                if (memcmp(expected, actual, sizeof(expected))) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+    }
+    VirtualFree(allocation, 0, MEM_RELEASE);
+    return ok;
+}
+
 int port_check_indexed_vertices(void)
 {
     rsx_state* state = (rsx_state*)calloc(1, sizeof(*state));
@@ -194,8 +235,14 @@ int port_check_indexed_vertices(void)
     state->vertex_attribs[2].frequency = 2;
     state->vertex_attribs[3].frequency = 3;
     state->frequency_divider_op = 1u << 2;
-    int short_ok = port_check_index_stream(state, 1);
-    int wide_ok = port_check_index_stream(state, 0);
+    int selected = port_fast_vertex_expansion;
+    int short_ok = 1, wide_ok = 1;
+    for (int mode = 0; mode <= 1; ++mode) {
+        port_fast_vertex_expansion = mode;
+        short_ok &= port_check_index_stream(state, 1);
+        wide_ok &= port_check_index_stream(state, 0);
+    }
+    port_fast_vertex_expansion = selected;
 
     PortIndexedVertices cache;
     VPSlot before[16], after[16], expected[16];
@@ -220,9 +267,10 @@ int port_check_indexed_vertices(void)
     int locations = port_check_index_locations(state);
     free(state);
 
-    int ok = short_ok && wide_ok && changed && fresh && interleaved && remap && wrap && locations;
+    int decoders = port_check_vertex_decoders();
+    int ok = short_ok && wide_ok && changed && fresh && interleaved && remap && wrap && locations && decoders;
     fprintf(stderr, "[compat-check] indexed vertices: BE16=%d BE32=%d in-draw write=%d "
-                    "new draw=%d interleaved=%d MAIN remap=%d LOCAL wrap=%d index locations=%d %s\n",
-            short_ok, wide_ok, changed, fresh, interleaved, remap, wrap, locations, ok ? "PASS" : "FAIL");
+                    "new draw=%d interleaved=%d MAIN remap=%d LOCAL wrap=%d index locations=%d guarded decode=%d %s\n",
+            short_ok, wide_ok, changed, fresh, interleaved, remap, wrap, locations, decoders, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
