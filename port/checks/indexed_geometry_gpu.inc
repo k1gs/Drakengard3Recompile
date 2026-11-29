@@ -1,5 +1,5 @@
-/* A nonzero start beyond R16, a parity change, and two RSX packet splits
- * inside triangles exercise the same VB, IB, merger and draw call as gameplay. */
+/* Exercise the gameplay VB, IB and draw call with a start beyond R16 and a
+ * parity change. The first packet split falls inside a triangle, the second after it. */
 enum { GEOMETRY_SIZE = 16, GEOMETRY_REFERENCES = 12 };
 
 static void port_geometry_fixture_upload(u32 vertex, unsigned point)
