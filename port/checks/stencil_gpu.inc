@@ -2,7 +2,7 @@
 static int port_stencil_fixture_draw(ID3D12Device* device,ID3D12GraphicsCommandList* list,
     ID3D12RootSignature* root,ID3DBlob* vs,ID3DBlob* ps,const rsx_state* st,
     unsigned column,float z,int reverse,int depth_test,const float color[4],
-    ID3D12PipelineState** owned)
+    ID3D12PipelineState** owned, const D3D12DrawRecord *record)
 {
     PortStencilKey key;u32 reference;
     if(!port_pack_stencil(st,&key,&reference))return 0;
@@ -22,10 +22,14 @@ static int port_stencil_fixture_draw(ID3D12Device* device,ID3D12GraphicsCommandL
     float constants[8]={color[0],color[1],color[2],color[3],z,(float)reverse,0,0};
     list->lpVtbl->SetGraphicsRoot32BitConstants(list,0,8,constants,0);
     D3D12_RECT rect={(LONG)column,0,(LONG)column+1,4};list->lpVtbl->RSSetScissorRects(list,1,&rect);
-    D3D12DrawRecord draw={0};
-    draw.vertex_count=3;
-    draw.zpass_epoch=port_zpass_draw_epoch();
-    port_zpass_draw(&draw,0);
+    if (!record) {
+        D3D12DrawRecord *draw = &s_d3d.draws[s_d3d.draw_count++];
+        draw->is_vp = 1;
+        draw->vertex_count = 3;
+        draw->zpass_epoch = port_zpass_draw_epoch();
+        record = draw;
+    }
+    port_zpass_draw(record, 0);
     return 1;
 }
 int port_check_stencil_gpu(void)
@@ -119,7 +123,7 @@ int port_check_stencil_gpu(void)
     list->lpVtbl->SetGraphicsRootSignature(list,root);list->lpVtbl->OMSetRenderTargets(list,1,&rtv,FALSE,&dsv);
     D3D12_VIEWPORT vp={0,0,9,4,0,1};list->lpVtbl->RSSetViewports(list,1,&vp);
     list->lpVtbl->IASetPrimitiveTopology(list,D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-#define DRAW(col,z,rev,dep,color) do {if(pso_count>=32 || !port_stencil_fixture_draw(device,list,root,vs,ps,&st,col,z,rev,dep,color,&psos[pso_count]))goto cleanup;pso_count++;} while(0)
+#define DRAW(col,z,rev,dep,color) do {if(pso_count>=32 || !port_stencil_fixture_draw(device,list,root,vs,ps,&st,col,z,rev,dep,color,&psos[pso_count],NULL))goto cleanup;pso_count++;} while(0)
 #define BASE() do {rsx_state_init(&st);st.stencil_test_enable=1;} while(0)
 #define PROBE(col,refval,mask,color) do {BASE();st.stencil_func=0x202;st.stencil_ref=refval;st.stencil_mask=mask;port_renderer_stencil_method(0x32C,0);DRAW(col,0,0,0,color);} while(0)
     BASE();st.stencil_ref=0x35;st.stencil_op_zpass=0x1E01;port_renderer_stencil_method(0x32C,0x0F);DRAW(0,0,0,0,black);
@@ -130,6 +134,9 @@ int port_check_stencil_gpu(void)
     PROBE(1,0x0B,0x0F,green);
     port_gcm_report_method(0x1D84,3);
     BASE();st.stencil_op_zfail=0x1E02;DRAW(2,0.75f,0,1,black);
+    extern int port_check_defer_gpu_report(u32);
+    extern void port_check_finish_gpu_reports(void);
+    if (!port_check_defer_gpu_report(16)) goto cleanup;
     port_gcm_report_method(0x17CC,0);
     PROBE(2,0xA1,255,blue);
     BASE();st.stencil_func=0x200;st.stencil_op_fail=0;DRAW(3,0,0,0,black);PROBE(3,0,255,yellow);
@@ -146,6 +153,32 @@ int port_check_stencil_gpu(void)
 #undef PROBE
 #undef BASE
 #undef DRAW
+    /* Record three further epochs before replay. The first fails depth. The
+     * last two write the same report slot, with four then eight visible
+     * samples. All four report commands share a single real GPU submission. */
+    const u32 next_slots[] = {17, 18, 18};
+    const u32 first_query_draw = s_d3d.draw_count;
+    port_gcm_report_method(0x17CC, 1);
+    for (unsigned group = 0; group < 3; ++group) {
+        port_gcm_report_method(0x17C8, 1);
+        for (unsigned i = 0; i < (group == 2 ? 2u : 1u); ++i) {
+            D3D12DrawRecord *draw = &s_d3d.draws[s_d3d.draw_count++];
+            draw->is_vp = 1;
+            draw->vertex_count = 3;
+            draw->zpass_epoch = port_zpass_draw_epoch();
+        }
+        if (!port_check_defer_gpu_report(next_slots[group])) goto cleanup;
+    }
+    rsx_state_init(&st);
+    st.stencil_test_enable = 0;
+    for (u32 i = first_query_draw; i < s_d3d.draw_count; ++i) {
+        const int behind_depth = i == first_query_draw;
+        if (pso_count >= 32 || !port_stencil_fixture_draw(device, list, root, vs, ps, &st, 8,
+                behind_depth ? 0.75f : 0.0f, 0, behind_depth, orange, &psos[pso_count], &s_d3d.draws[i]))
+            goto cleanup;
+        ++pso_count;
+    }
+    s_d3d.draw_count = 0; /* The fixture has encoded its records in list. */
     D3D12_RESOURCE_BARRIER barriers[2]={{0},{0}};
     for(unsigned i=0;i<2;i++) {
         barriers[i].Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;barriers[i].Transition.pResource=i?depth:target;
@@ -165,8 +198,11 @@ int port_check_stencil_gpu(void)
     STENCIL_TRY(queue->lpVtbl->Signal(queue,fence,1));STENCIL_TRY(fence->lpVtbl->SetEventOnCompletion(fence,1,event));
     if(WaitForSingleObject(event,5000)!=WAIT_OBJECT_0 || fence->lpVtbl->GetCompletedValue(fence)<1)abort();
     s_d3d.fence_values[0]=1;
-    port_gcm_report_method(0x1800,0x01000100);
+    if (port_zpass_report_count != 4) goto cleanup;
+    port_check_finish_gpu_reports();
     u32 samples=cellGcmGetReport(1,16);
+    u32 rejected_samples=cellGcmGetReport(1,17);
+    u32 overwritten_samples=cellGcmGetReport(1,18);
     port_gcm_report_method(0x17C8,1);
     port_gcm_report_method(0x1800,0x01000110);
     u32 cleared=cellGcmGetReport(1,17);
@@ -181,7 +217,12 @@ int port_check_stencil_gpu(void)
         query_count,samples,cleared,retained,main_ignored);
     unsigned char* data=NULL;D3D12_RANGE range={0,(SIZE_T)total};STENCIL_TRY(readback->lpVtbl->Map(readback,0,&range,(void**)&data));
     static const u8 expected[7][4]={{255,0,0,0xA5},{0,255,0,0xAB},{0,0,255,0xA1},{255,255,0,0},{255,0,255,0x5F},{0,255,255,0},{255,128,0,0xA0}};
-    ok=query_count==3 && samples==4 && cleared==0 && retained==4 && main_ignored==4 && report_dma;
+    extern int port_check_zpass_reader_visibility(void);
+    const int readers_ok = port_check_zpass_reader_visibility();
+    fprintf(stderr,"[compat-check] ZPASS batched reports=4 slots=16,17,18,18 samples=%u,%u,%u\n",
+            samples,rejected_samples,overwritten_samples);
+    ok=query_count==7 && samples==4 && rejected_samples==0 && overwritten_samples==8 &&
+        cleared==0 && retained==4 && main_ignored==4 && report_dma && readers_ok;
     for(unsigned y=0;y<4;y++) {
         for(unsigned x=0;x<9;x++) {
             u8* p=data+fp[0].Offset+y*fp[0].Footprint.RowPitch+x*4;

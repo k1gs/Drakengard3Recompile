@@ -2,6 +2,7 @@
 from pathlib import Path
 from prepare_nv0039 import prepare as prepare_nv0039
 from prepare_fifo_constant_stream import prepare as prepare_fifo_constant_stream
+from prepare_report_readers import prepare as prepare_report_readers
 from compat_source import resolve_local_includes, write_if_changed
 
 
@@ -416,14 +417,36 @@ static void port_fifo_wrap_reset(void) { memset(&port_fifo_wrap,0,sizeof(port_fi
     report_reset='    port_nv0039_reset();\n'
     if text.count(report_anchor)!=1 or text.count(report_reset)!=2:
         raise ValueError('Pinned GCM report placement changed')
+    table_reset = '    memset(s_report_data, 0, sizeof(s_report_data));'
+    if text.count(table_reset) != 2:
+        raise ValueError('GCM report table reset sites changed')
     report=(Path(__file__).resolve().parents[1]/'port/gcm_zpass.inc').read_text(encoding='utf-8')
     text=text.replace(report_anchor,report+'\n'+report_anchor)
     text=text.replace('    port_nv0039_reset();\n    memset(s_report_data,',
                       '    port_fifo_wrap_reset();\n    port_gcm_report_reset();\n    port_nv0039_reset();\n    memset(s_report_data,')
     text='static void port_fifo_wrap_reset(void);\nstatic void port_gcm_report_reset(void);\n'+text
+    # The reset helper contains the same memset. Replace only its two callers.
+    reset_call = '    port_nv0039_reset();\n' + table_reset
+    if text.count(reset_call) != 2:
+        raise ValueError('GCM report reset order changed')
+    text = ('static void port_gcm_clear_report_table(void);\n'
+            + text.replace(reset_call, '    port_nv0039_reset();\n    port_gcm_clear_report_table();'))
     text = prepare_semaphore_wait(text)
     text = prepare_fifo_constant_stream(text)
+    text = prepare_report_readers(text)
+    for anchor, replacement in (
+        ("        u32 type = w >> 29;",
+         "        if (port_zpass_report_count && !port_gcm_continues_reports(w, s_state.primitive_type))\n"
+         "            port_gcm_finish_reports();\n"
+         "        u32 type = w >> 29;"),
+        ("port_gcm_report_method(m, method_value);", "port_gcm_process_report(m, method_value, count == 1);"),
+        ("    /* Walker watchdog.", "    port_gcm_finish_reports();\n\n    /* Walker watchdog."),
+    ):
+        if text.count(anchor) != 1:
+            raise ValueError("FIFO report boundary changed: " + anchor)
+        text = text.replace(anchor, replacement)
     text = prepare_display_queue(text, source, sdk, output)
+    text += '\n#include "checks/zpass_readers.inc"\n'
     target=output/'cellGcmSys_compat.c'
     if not target.exists() or target.read_text(encoding='utf-8')!=text:
         target.write_text(text,encoding='utf-8')

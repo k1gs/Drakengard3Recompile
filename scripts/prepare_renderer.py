@@ -2,6 +2,7 @@
 import re
 from pathlib import Path
 from prepare_texcoord_varyings import prepare_draw_output_mask, prepare_fragment_inputs, prepare_vertex_outputs
+from prepare_fragment_precision import prepare as prepare_fragment_precision
 from prepare_texture_units import prepare as prepare_texture_units
 from prepare_frame_boundaries import prepare as prepare_frame_boundaries
 from prepare_texture_cache import prepare as prepare_texture_cache
@@ -65,6 +66,7 @@ def prepare(sdk, output):
     fp_text = fp_text.replace(arithmetic, arithmetic + '''
         case OP_DDX: snprintf(rhs, sizeof(rhs), "ddx(%s)", a); break;
         case OP_DDY: snprintf(rhs, sizeof(rhs), "ddy(%s)", a); break;''')
+    fp_text = prepare_fragment_precision(fp_text)
     fp_target=output/'rsx_fp_decompiler_compat.c'
     if not fp_target.exists() or fp_target.read_text(encoding='utf-8')!=fp_text:
         fp_target.write_text(fp_text,encoding='utf-8')
@@ -867,6 +869,8 @@ int port_check_renderer_options(void)
     text=prepare_rt_layouts(text)
     replace('    int   is_clear;', '    u64   zpass_epoch;\n    int   is_clear;')
     zpass=(Path(__file__).resolve().parents[1]/'port/renderer_zpass.inc').read_text(encoding='utf-8')
+    replace('            port_emit_texture_perf_window();',
+            '            port_emit_texture_perf_window();\n            port_zpass_emit_perf();')
     replace('static void port_rt_storage_release(void)\n{', zpass+'\nstatic void port_rt_storage_release(void)\n{')
     for record, count in (('dr->', 3), ('s_d3d.draws[s_d3d.draw_count].', 2)):
         pattern=rf'(?m)^([ ]*)({re.escape(record)}is_clear[ ]*= 0;)'
