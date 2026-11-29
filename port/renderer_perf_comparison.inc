@@ -9,6 +9,9 @@ static int port_use_local_index_base = 1;
 static int port_fast_vertex_expansion = 1;
 static int port_use_index_upload = 1;
 static int port_use_vertex_attributes = 1;
+static int port_legacy_screen_copy;
+static unsigned port_screen_copy_count;
+static u64 port_screen_copy_bytes;
 static u32 port_verify_index_references;
 static u32 port_verify_attribute_references;
 /* The verifier is bounded to the PERF period in which its trigger is armed. */
@@ -53,6 +56,7 @@ static void port_update_perf_comparisons(void)
     static PortPerfComparison packets = {NULL, -1};
     static PortPerfComparison zpass = {NULL, -1}, indices = {NULL, -1}, expansion = {NULL, -1};
     static PortPerfComparison queue = {NULL, -1};
+    static PortPerfComparison screen_copy = {NULL, -1};
     static PortPerfComparison upload = {NULL, -1};
     static PortPerfComparison attributes = {NULL, -1};
     static const char *verify_trigger, *attribute_verify_trigger;
@@ -64,6 +68,7 @@ static void port_update_perf_comparisons(void)
         indices.trigger = getenv("PORT_VERTEX_COMPARE_TRIGGER");
         expansion.trigger = getenv("PORT_VERTEX_EXPAND_COMPARE_TRIGGER");
         queue.trigger = getenv("PORT_QUEUE_FENCE_COMPARE_TRIGGER");
+        screen_copy.trigger = getenv("PORT_SCREEN_COPY_COMPARE_TRIGGER");
         upload.trigger = getenv("PORT_INDEX_UPLOAD_COMPARE_TRIGGER");
         verify_trigger = getenv("PORT_INDEX_UPLOAD_VERIFY_TRIGGER");
         attributes.trigger = getenv("PORT_VERTEX_ATTRIBUTES_COMPARE_TRIGGER");
@@ -79,6 +84,12 @@ static void port_update_perf_comparisons(void)
     int expansion_mode = port_next_compare_mode(&expansion, "VP-expand-compare");
     if (expansion_mode >= 0) port_fast_vertex_expansion = expansion_mode;
     port_emit_queue_stats();
+    fprintf(stderr, "[screen-copy-work] copies=%u bytes=%llu\n",
+            port_screen_copy_count, (unsigned long long)port_screen_copy_bytes);
+    port_screen_copy_count = 0;
+    port_screen_copy_bytes = 0;
+    int screen_mode = port_next_compare_mode(&screen_copy, "screen-copy-compare");
+    if (screen_mode >= 0) port_legacy_screen_copy = !screen_mode;
     int queue_mode = port_next_compare_mode(&queue, "queue-fence-compare");
     if (queue_mode >= 0) port_reuse_queue_ticket = queue_mode;
     fprintf(stderr, "[index-upload] expanded=%llu indices=%llu vertices=%llu reused=%llu\n",

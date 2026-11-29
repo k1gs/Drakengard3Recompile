@@ -192,6 +192,47 @@ static void render_frame(void)''')
     if 'SCREEN_AS_TEX' not in text[start:end] or 's_screen_copy' not in text[start:end]:
         raise ValueError('Pinned screen-size sampler override changed')
     text=text[:start]+text[end:]
+    # The only remaining reader of the synthetic screen snapshot is its
+    # explicit diagnostic dump. Keep the original copy path for comparison.
+    start = text.index('static void screen_copy_capture(u32 fi)\n{')
+    end = text.index('\n}', start) + 2
+    outside = re.sub(r'/\*.*?\*/|//[^\n]*', '', text[:start] + text[end:], flags=re.S)
+    declaration = 'static ID3D12Resource* s_screen_copy = NULL;'
+    if 's_screen_copy' in outside.replace(declaration, ''):
+        raise ValueError('Screen snapshot has a new consumer; review its lifetime')
+    replace('''static void screen_copy_capture(u32 fi)
+{
+    static int en = -1;
+    if (en < 0) { const char* e = getenv("SCREEN_AS_TEX"); en = e ? atoi(e) : 1; }
+    if (!en || !s_d3d.device) return;''', '''static void port_screen_copy_capture(u32 fi, int legacy, int dump_requested)
+{
+    if (!s_d3d.device || (!legacy && !(dump_requested && s_d3d.readback_buf))) return;''')
+    replace('''                { static int sd = -1;
+                  if (sd < 0) { const char* e = getenv("SCREENCOPY_DUMP"); sd = e ? atoi(e) : 0; }
+                  if (sd && s_d3d.readback_buf) {''', '''                {
+                  if (dump_requested && s_d3d.readback_buf) {''')
+    copy = '                    s_screen_copy, s_d3d.render_targets[fi]);'
+    replace(copy, copy + '''
+                if (perf_on()) {
+                    ++port_screen_copy_count;
+                    port_screen_copy_bytes += (u64)s_d3d.width * s_d3d.height * 4;
+                }''')
+    start = text.index('static void port_screen_copy_capture(')
+    end = text.index('\n}', start) + 2
+    text = text[:end] + '''
+
+static void screen_copy_capture(u32 fi)
+{
+    static int enabled = -1, dump_requested;
+    if (enabled < 0) {
+        const char* capture = getenv("SCREEN_AS_TEX");
+        const char* dump = getenv("SCREENCOPY_DUMP");
+        enabled = !capture || atoi(capture) != 0;
+        dump_requested = dump && atoi(dump) != 0;
+    }
+    if (enabled) port_screen_copy_capture(fi, port_legacy_screen_copy, dump_requested);
+}
+''' + text[end:]
     # A 16-KiB decode window can carry at most 512 CONST instructions, each
     # consuming 16 instruction bytes and 16 payload bytes. b1 also has five
     # metadata rows; round (512+5)*16 to the D3D12 256-byte CBV alignment.
@@ -1036,6 +1077,12 @@ static int off_rt_get(''')
     text = '#include "cellGcmSys_compat.h"\n' + text
     text=prepare_renderer_options(text)
     text=prepare_queue_fence(text)
+    shutdown = '    /* Release D3D12 resources */'
+    replace(shutdown, '''    if (s_screen_copy) {
+        s_screen_copy->lpVtbl->Release(s_screen_copy);
+        s_screen_copy = NULL;
+    }
+''' + shutdown)
     text=prepare_texture_gamma.renderer(text)
     text=prepare_index_upload(text)
     text='#include "runtime/fifo_profile.h"\n'+text

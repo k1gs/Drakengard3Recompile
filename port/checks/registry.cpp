@@ -23,6 +23,7 @@ extern "C"
     int port_check_depth_surfaces();
     int port_check_depth_surfaces_gpu();
     int port_check_feedback_surfaces_gpu();
+    int port_check_screen_copy_gpu();
     int port_check_vertex_cache();
     int port_check_vertex_program_identity();
     int port_check_pipeline_cache();
@@ -115,6 +116,7 @@ const Check checks[] = {
     {"--check-depth-surfaces", port_check_depth_surfaces},
     {"--check-depth-surfaces-gpu", port_check_depth_surfaces_gpu},
     {"--check-feedback-surfaces-gpu", port_check_feedback_surfaces_gpu},
+    {"--check-screen-copy-gpu", port_check_screen_copy_gpu},
     {"--check-vertex-cache", port_check_vertex_cache},
     {"--check-vertex-program-identity", port_check_vertex_program_identity},
     {"--check-pipeline-cache", port_check_pipeline_cache},

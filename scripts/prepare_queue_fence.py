@@ -1,5 +1,12 @@
 """Track the submission horizon of the renderer's single D3D12 queue."""
 import re
+from prepare_queue_timestamps import prepare as prepare_queue_timestamps
+
+
+def replace_once(text, old, new):
+    if text.count(old) != 1:
+        raise ValueError(f'Pinned renderer queue boundary changed: {old!r}')
+    return text.replace(old, new)
 
 
 def prepare(text):
@@ -21,4 +28,26 @@ def prepare(text):
     if text.count(present) != 1:
         raise ValueError('Pinned swap chain Present changed')
     text = text.replace(present, present + '\n        s_d3d.queue_work_pending = 1;')
-    return text + '\n#include "checks/queue_fence.inc"\n'
+    text = replace_once(text, '    move_to_next_frame();',
+                        '    move_to_next_frame(s_present_this_frame);')
+    text = replace_once(text, '     * costs little. */\n    wait_for_gpu();',
+                        '     * costs little. */\n    port_wait_for_tail(PORT_WAIT_SHARED_REUSE);')
+    text = replace_once(text, '    s_present_this_frame=1;\n    wait_for_gpu();',
+                        '    s_present_this_frame=1;\n    port_wait_for_tail(PORT_WAIT_COMPLETION);')
+    text = replace_once(text, '        s_present_this_frame = has_display;\n        render_frame();',
+                        '        s_present_this_frame = has_display;\n'
+                        '        const PortQueueCause previous = port_queue_cause;\n'
+                        '        port_queue_cause = PORT_QUEUE_PRESENT;\n'
+                        '        render_frame();\n        port_queue_cause = previous;')
+    text = prepare_queue_timestamps(text)
+    return text + '''
+void port_renderer_submit_for(PortQueueCause cause)
+{
+    const PortQueueCause previous = port_queue_cause;
+    port_queue_cause = cause;
+    port_renderer_submit_pending();
+    port_queue_cause = previous;
+}
+#include "checks/queue_fence.inc"
+#include "checks/screen_copy_gpu.inc"
+'''

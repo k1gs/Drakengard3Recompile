@@ -41,7 +41,7 @@ def prepare_display_queue(text, source, sdk, output):
                     const u32 buffer = vm_read32(dea);
                     if (buffer < CELL_GCM_MAX_DISPLAY_BUFFER_NUM) {
                         extern void port_rsx_display_queued(u32, u32);
-                        port_renderer_submit_pending();
+                        port_renderer_submit_for(PORT_QUEUE_DISPLAY);
                         if (mfull == 0xE944u) port_display_packet_ready(buffer);
                         port_rsx_display_queued((mfull - 0xE940u) / 4, buffer);
                     }
@@ -107,7 +107,7 @@ static void port_sema_reset(void)
                     const u32 address = GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu);
                     const u32 value = vm_read32(dea);
                     if (m == 0x6Cu) {
-                        port_renderer_submit_pending();
+                        port_renderer_submit_for(PORT_QUEUE_SEMAPHORE_6C);
                         vm_write32(address, value);
                     } else {
                         const u32 observed = vm_read32(address);
@@ -218,7 +218,7 @@ int port_check_vblank_counter(void)
     return slot;
 }
 '''+text[end:]
-    text='void port_renderer_submit_pending(void);\nstatic const void* s_port_gcm_render_state;\n'+text
+    text='#include "renderer_queue_consumer.h"\nstatic const void* s_port_gcm_render_state;\n'+text
     anchor='    static rsx_state s_state;'
     if text.count(anchor)!=1: raise ValueError('Pinned FIFO render state changed')
     text=text.replace(anchor,anchor+'\n    s_port_gcm_render_state=&s_state;')
@@ -252,9 +252,11 @@ int port_check_vblank_counter(void)
                 && gcm_ea2io(cur) == put) {''')
     for old,new in (
         ('else if (m == 0x6Cu) vm_write32(la, v);',
-         'else if (m == 0x6Cu) { port_renderer_submit_pending(); vm_write32(la, v); }'),
+         'else if (m == 0x6Cu) { port_renderer_submit_for(PORT_QUEUE_SEMAPHORE_6C); vm_write32(la, v); }'),
         ('                    rsx_process_method(&s_state, m, vm_read32(dea));',
-         '                    if(m==0x50u || m==0x1D70u || m==0x1D74u) port_renderer_submit_pending();\n'
+         '                    if (m == 0x50u) port_renderer_submit_for(PORT_QUEUE_REFERENCE_50);\n'
+         '                    if (m == 0x1D70u) port_renderer_submit_for(PORT_QUEUE_SEMAPHORE_1D70);\n'
+         '                    if (m == 0x1D74u) port_renderer_submit_for(PORT_QUEUE_SEMAPHORE_1D74);\n'
          '                    rsx_process_method(&s_state, m, vm_read32(dea));'),
     ):
         if text.count(old)!=1: raise ValueError('Pinned GPU fence anchor changed')

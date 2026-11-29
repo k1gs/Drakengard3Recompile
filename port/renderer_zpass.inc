@@ -153,12 +153,11 @@ void port_renderer_finish_zpass_reports(void)
 {
     if (!port_zpass_report_count)
         return;
-    extern void port_renderer_submit_pending(void);
     extern void port_gcm_publish_zpass(u32 slot, u32 samples);
     if (s_d3d.draw_count) {
-        port_renderer_submit_pending(); /* Includes the fence for these draws. */
+        port_renderer_submit_for(PORT_QUEUE_ZPASS); /* Includes the fence for these draws. */
     } else if (port_zpass_queries) {
-        wait_for_gpu();
+        port_wait_for_zpass_readback();
     }
     port_zpass_collect();
     for (unsigned i = 0; i < port_zpass_report_count; ++i)
@@ -173,14 +172,13 @@ int port_renderer_zpass_read(u32* samples)
     if(!s_d3d.initialized)return 0;
     for(u32 i=0;i<s_d3d.draw_count;i++) {
         if(s_d3d.draws[i].zpass_epoch!=port_zpass_epoch)continue;
-        extern void port_renderer_submit_pending(void);
-        port_renderer_submit_pending();
+        port_renderer_submit_for(PORT_QUEUE_ZPASS);
         port_zpass_collect();
         *samples=port_zpass_total;
         return 1;
     }
     if(port_zpass_queries) {
-        wait_for_gpu();
+        port_wait_for_zpass_readback();
         port_zpass_collect();
     }
     *samples=port_zpass_total;

@@ -135,6 +135,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/prepare_renderer.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/prepare_renderer_options.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/prepare_queue_fence.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/prepare_queue_timestamps.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/prepare_index_upload.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/prepare_texture_gamma.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/texture_gamma.hlsl"

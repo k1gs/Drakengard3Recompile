@@ -372,7 +372,7 @@ static void port_rt_buffers_decay(void)
 
 static void port_rt_wait_for_readback(void)
 {
-    wait_for_gpu();
+    port_wait_for_tail(PORT_WAIT_READBACK);
     u64 completed=s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
     if(completed==UINT64_MAX || completed<s_d3d.fence_values[s_d3d.frame_index]) {
         fprintf(stderr,"[rt-layout] color readback fence did not complete\n");

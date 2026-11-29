@@ -122,7 +122,7 @@ static int port_nv0039_copy(const PortNv0039* p,u32 notify)
        (p->out_dma!=0xFEED0000u && p->out_dma!=0xFEED0001u))return PORT_NV_CONTEXT;
     /* A queued draw may be the source producer or a previous destination
      * reader. Execute it through the normal FIFO/renderer boundary first. */
-    port_renderer_submit_pending();
+    port_renderer_submit_for(PORT_QUEUE_COPY);
     u64 in_bytes=(u64)(p->width-1)*in+1,out_bytes=(u64)(p->width-1)*out+1;
     u64 src_low=0x100000000ull,src_high=0,dst_low=0x100000000ull,dst_high=0;
     int gpu_source=0;
