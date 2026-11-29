@@ -125,6 +125,10 @@ Tests run **hidden by default** and close automatically at the requested time li
 
 Add `-Interactive` to open a visible window. Focus it before using the keyboard; **F12** closes an interactive test. Rendering stability is still being investigated, so hidden captures remain the default.
 
+The default render resolution is **1920×1080**. Use `-VideoMode 720p` for the original resolution. The initial window fits the desktop work area. Press **F3** in the game window to hide or show the diagnostics panel. It shows guest flips per second, average frame time over the last 32 flips, total flips, the game display buffer size and the window's client size.
+
+The original frame limit is **30 FPS**. Use `-FrameLimit 60` to test the higher engine limit. Actual performance depends on the scene. Both video settings apply to the current run.
+
 | Keyboard | Game action |
 | --- | --- |
 | Enter / Esc | Start; request a cutscene skip |

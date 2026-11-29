@@ -1,5 +1,7 @@
 #include "ppu_recomp.h"
 #include "ps3emu/nid.h"
+#include "compat/graphics_config.h"
+#include "runtime/video_mode.h"
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -64,7 +66,9 @@ static void is_available(ppu_context* ctx)
         result(ctx,(rc == -13 || rc == -14 || rc == -11) ? no_entitlement : bad_format);
         return;
     }
-    decoded_paths[host] = destination;
+    const char* limit = std::getenv("PORT_FRAME_LIMIT");
+    decoded_paths[host] = port_graphics_config_path(guest, destination,
+        port_video_mode().height == 1080, limit && std::strcmp(limit, "60") == 0);
     fprintf(stderr, "[resource-api] verified license-3 resource available: %s\n", guest);
     ctx->gpr[3] = 0;
 }

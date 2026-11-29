@@ -122,6 +122,9 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/prepare_runtime.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/prepare_edat.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/prepare_input.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/prepare_video_out.py"
+    "${PS3RECOMP_DIR}/libs/video/cellVideoOut.c"
+    "${PS3RECOMP_DIR}/libs/video/cellVideoOut.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/prepare_spu_tasks.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/prepare_spu_dispatch.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/prepare_gcm.py"
@@ -258,6 +261,8 @@ endif()
 # Handwritten code is grouped by responsibility; generated code stays local.
 set(PORT_RUNTIME_SOURCES
     runtime/frame_clock.cpp
+    runtime/video_mode.cpp
+    runtime/overlay_window.cpp
     runtime/movie_skip.cpp
     runtime/guest_memory.cpp
     runtime/ppu_vmx.cpp
@@ -267,6 +272,7 @@ set(PORT_RUNTIME_SOURCES
 )
 set(PORT_COMPAT_SOURCES
     compat/trophy_abi.cpp
+    compat/graphics_config.cpp
     compat/resource_api.cpp
     compat/overlay_api.cpp
     compat/queue_api.cpp
@@ -277,6 +283,9 @@ set(PORT_DIAGNOSTIC_SOURCES
 )
 set(PORT_CHECK_SOURCES
     checks/registry.cpp
+    checks/video_mode.c
+    checks/graphics_config.cpp
+    checks/overlay_window.cpp
     checks/compat_checks.cpp
     checks/queue_wake_checks.cpp
     checks/ppu_vmx_checks.cpp
@@ -301,6 +310,7 @@ set(PORT_PREPARED_SOURCES
     "${CMAKE_CURRENT_BINARY_DIR}/cellSpurs_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/cellGcmSys_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/cellPad_compat.c"
+    "${CMAKE_CURRENT_BINARY_DIR}/cellVideoOut_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/rsx_d3d12_backend_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/rsx_fp_decompiler_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/rsx_vp_decompiler_compat.c"

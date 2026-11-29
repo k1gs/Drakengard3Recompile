@@ -1,11 +1,15 @@
 // Owns D3D12 presentation, FIFO draining and guest vblank/flip pacing.
 #include "host.h"
+#include "video_mode.h"
+#include "overlay_window.h"
+#include "cellGcmSys.h"
 #include <cstdio>
 #include <cstdlib>
 
 extern "C"
 {
     int rsx_d3d12_backend_init(uint32_t, uint32_t, const char *);
+    HWND port_rsx_window(void);
     void rsx_d3d12_backend_present(void);
     int rsx_d3d12_backend_pump_messages(void);
     void cellGcmTickVBlank(void);
@@ -18,6 +22,7 @@ extern "C"
 }
 
 static volatile LONG g_frames_presented = 0;
+static bool overlay_active;
 
 /* Frames handed to the backend at a guest FLIP boundary -- one per frame the
  * guest actually finished. The presents made before the guest's first flip, so
@@ -30,7 +35,13 @@ extern "C" unsigned ppu_boot_frames_presented(void)
 
 static void present_guest_frame(void)
 {
+    const CellGcmDisplayInfo* display = overlay_active ?
+        cellGcmGetDisplayInfo(cellGcmGetCurrentDisplayBufferId()) : nullptr;
+    const unsigned width = display ? display->width : 0;
+    const unsigned height = display ? display->height : 0;
     rsx_d3d12_backend_present();
+    if (overlay_active)
+        port_overlay_guest_flip(width, height);
     cellGcmTickFlip();
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which is not an atomic increment. */
@@ -43,7 +54,10 @@ static DWORD WINAPI frame_clock(LPVOID)
     if (!title || !*title)
         title = "ps3recomp";
 
-    int rsx_ok = (rsx_d3d12_backend_init(1280, 720, title) == 0);
+    const PortVideoMode mode = port_video_mode();
+    int rsx_ok = (rsx_d3d12_backend_init(mode.width, mode.height, title) == 0);
+    if (rsx_ok && IsWindowVisible(port_rsx_window()))
+        overlay_active = port_overlay_start(port_rsx_window()) != 0;
     fprintf(stderr, "[rsx] %s backend init %s\n", "D3D12", rsx_ok ? "OK -- window open" : "FAILED");
 
     unsigned last_flip = 0;
@@ -130,6 +144,10 @@ static DWORD WINAPI frame_clock(LPVOID)
 
             if (rsx_d3d12_backend_pump_messages() != 0)
             {
+                if (overlay_active) {
+                    port_overlay_stop();
+                    overlay_active = false;
+                }
                 rsx_ok = 0; /* window closed */
                 continue;
             }
@@ -169,5 +187,6 @@ static DWORD WINAPI frame_clock(LPVOID)
 
 void port_start_frame_clock()
 {
+    port_prepare_video_mode();
     CreateThread(nullptr, 4u * 1024 * 1024, frame_clock, nullptr, 0, nullptr);
 }

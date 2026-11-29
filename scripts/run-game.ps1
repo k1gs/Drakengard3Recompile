@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param([ValidateRange(5,500)][int]$Seconds=30, [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Run='001', [switch]$CaptureFrames, [switch]$CaptureRsx, [switch]$Interactive, [switch]$KeyboardOnly, [Alias('SkipIntro')][switch]$SkipMovies, [ValidateRange(1,600)][int]$CaptureCount=12, [ValidateRange(1,3600)][int]$CaptureEvery=120, [switch]$PixCapture, [string]$Hdd0Root,
-      [string]$GameExecutable = (Join-Path $PSScriptRoot '../build/game/DrakengardRecompile.exe'))
+      [string]$GameExecutable = (Join-Path $PSScriptRoot '../build/game/DrakengardRecompile.exe'),
+      [ValidateSet('720p','1080p')][string]$VideoMode, [ValidateSet('30','60')][string]$FrameLimit)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $exe = (Get-Item -LiteralPath $GameExecutable).FullName
@@ -30,6 +31,8 @@ $values = @{
     PORT_FIFO_DUMP_DIR=$fifoDir
 }
 $previous = @{}
+if ($VideoMode) { $values.PORT_VIDEO_MODE = $VideoMode }
+if ($FrameLimit) { $values.PORT_FRAME_LIMIT = $FrameLimit }
 if($PixCapture) {
     if($Seconds -gt 300){throw 'PIX runs are limited to 300 seconds'}
     $tools=& (Join-Path $PSScriptRoot 'doctor-gpu-tools.ps1') -Json | ConvertFrom-Json
@@ -64,6 +67,7 @@ $diagnostics = @{}
 if ($env:PORT_SPU_PROFILE) { $diagnostics.PORT_SPU_PROFILE=$env:PORT_SPU_PROFILE }
 if ($env:PORT_MSDSP_NATIVE) { $diagnostics.PORT_MSDSP_NATIVE=$env:PORT_MSDSP_NATIVE }
 $diagnosticNames = @(
+    'PORT_VIDEO_MODE', 'PORT_FRAME_LIMIT',
     'PORT_ZPASS_BATCH', 'PORT_ZPASS_COMPARE_TRIGGER', 'PORT_VERTEX_COMPARE_TRIGGER', 'PORT_VERTEX_EXPAND_COMPARE_TRIGGER',
     'PORT_QUEUE_FENCE_COMPARE_TRIGGER',
     'PORT_INDEX_UPLOAD_COMPARE_TRIGGER', 'PORT_INDEX_UPLOAD_VERIFY_TRIGGER',

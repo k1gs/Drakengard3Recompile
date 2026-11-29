@@ -5,6 +5,8 @@
 extern "C"
 {
     int port_check_movie_skip();
+    int port_check_video_mode();
+    int port_check_graphics_config();
     int port_check_present_boundary();
     int port_check_queue_fence_gpu();
     int port_check_indexed_geometry_gpu();
@@ -63,6 +65,7 @@ extern "C"
     int port_check_spu_task_replay();
     int port_check_task_write_watch();
     int port_check_taskset_arguments();
+    int port_check_overlay();
 }
 
 namespace
@@ -73,6 +76,8 @@ struct Check
     int (*run)();
 };
 const Check checks[] = {
+    {"--check-video-mode", port_check_video_mode},
+    {"--check-graphics-config", port_check_graphics_config},
     {"--check-gcm-constant-packet", port_check_gcm_constant_packet},
     {"--check-nv0039", port_check_nv0039},
     {"--check-gcm-address-space", port_check_gcm_address_space},
@@ -126,6 +131,7 @@ const Check checks[] = {
     {"--check-gcm-park", port_check_gcm_park},
     {"--check-fifo-flip-boundary", port_check_fifo_flip_boundary},
     {"--check-fifo-engine-isolation", port_check_fifo_engine_isolation},
+    {"--check-overlay", port_check_overlay},
     {"--check-fifo-semaphore", port_check_fifo_semaphore},
     {"--check-prepare-flip", port_check_prepare_flip},
     {"--check-spu-interpreter-halt", port_check_spu_interpreter_halt},

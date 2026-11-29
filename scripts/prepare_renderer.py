@@ -859,6 +859,17 @@ int port_check_renderer_options(void)
 
 '''
     replace('static int perf_on(void)',options+'static int perf_on(void)')
+    replace('#include <windows.h>', '#include <windows.h>\n#include "runtime/overlay_window.h"\n#include "runtime/window_bounds.h"')
+    replace('static LRESULT CALLBACK d3d12_wndproc(', '''HWND port_rsx_window(void)
+{
+    return s_d3d.hwnd;
+}
+
+static LRESULT CALLBACK d3d12_wndproc(''')
+    replace('    case WM_KEYDOWN:', '''    case WM_KEYDOWN:
+        if (wp == VK_F3 && !(lp & (1L << 30))) port_overlay_toggle(hwnd);''')
+    replace('    RECT wr = {0, 0, (LONG)width, (LONG)height};\n    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);',
+            '    RECT wr = port_video_window_bounds(width, height);')
     text=prepare_texture_units(text)
     text=prepare_texture_cache(text)
     text=prepare_frame_boundaries(text)
