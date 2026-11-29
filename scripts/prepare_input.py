@@ -19,6 +19,11 @@ def prepare(sdk, output):
         ('if (!s_host_state[0].connected) pad_poll_keyboard();',
          'if (!s_host_state[0].connected || port_input_flag_enabled(getenv("PORT_KEYBOARD_ONLY"))) pad_poll_keyboard();'),
         ('s_st = e ? 1 : 0;\n        if (e)', 's_st = e && *e;\n        if (s_st)'),
+        ('vm_write16((unsigned long long)ea + 4 + (unsigned int)_i * 2, data->button[_i]);',
+         'vm_write16((unsigned long long)ea + 4 + (unsigned int)_i * 2, data->button[_i]);\n'
+         '#if PAD_BACKEND_SDL2\n'
+         '        port_pad_trace_report(port_no, data);\n'
+         '#endif'),
     )
     for old, new in changes:
         if text.count(old) != 1:

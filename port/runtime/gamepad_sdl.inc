@@ -14,6 +14,40 @@ static PadHostState port_pad_snapshot[PAD_MAX_HOST_PORTS];
 static PortPadRumble port_pad_rumble[PAD_MAX_HOST_PORTS];
 static Uint64 port_pad_last_poll;
 
+enum PortPadTraceSource { PORT_PAD_TRACE_SDL, PORT_PAD_TRACE_GUEST };
+static int port_pad_trace_enabled;
+static SDL_atomic_t port_pad_trace_previous[2][PAD_MAX_HOST_PORTS];
+static SDL_atomic_t port_pad_trace_count;
+
+/* Compare the snapshots published by the SDL worker with the packets
+ * delivered to the game. A short guest packet has no pressure field. */
+static void port_pad_trace_buttons(Uint64 sample_ms, enum PortPadTraceSource source, unsigned port,
+                                   unsigned buttons, int down_pressure)
+{
+    int state = (int)(((unsigned)(down_pressure + 1) << 16) | buttons);
+    if (SDL_AtomicSet(&port_pad_trace_previous[source][port], state) == state)
+        return;
+    int index = SDL_AtomicAdd(&port_pad_trace_count, 1);
+    if (index < 8192) {
+        fprintf(stderr, "[pad-trace] ms=%llu source=%s port=%u buttons=%04X down_pressure=%d\n",
+                (unsigned long long)sample_ms,
+                source == PORT_PAD_TRACE_SDL ? "SDL" : "guest", port, buttons, down_pressure);
+    } else if (index == 8192) {
+        fprintf(stderr, "[pad-trace] reached 8192 button changes\n");
+    }
+}
+
+static void port_pad_trace_report(unsigned port, const CellPadData* data)
+{
+    if (!port_pad_trace_enabled || port >= PAD_MAX_HOST_PORTS || data->len <= 0)
+        return;
+    unsigned buttons = data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |
+                       ((unsigned)data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] << 8);
+    int pressure = data->len > CELL_PAD_BTN_OFFSET_PRESS_DOWN ?
+                   data->button[CELL_PAD_BTN_OFFSET_PRESS_DOWN] : -1;
+    port_pad_trace_buttons(SDL_GetTicks64(), PORT_PAD_TRACE_GUEST, port, buttons, pressure);
+}
+
 static void port_pad_neutral(PadHostState* hs)
 {
     memset(hs, 0, sizeof *hs);
@@ -183,6 +217,11 @@ static int SDLCALL port_pad_worker(void* unused)
         for (int p = 0; p < PAD_MAX_HOST_PORTS; ++p)
             if (changed[p]) memset(&port_pad_rumble[p], 0, sizeof port_pad_rumble[p]);
         SDL_UnlockMutex(port_pad_lock);
+        if (port_pad_trace_enabled) {
+            for (unsigned p = 0; p < PAD_MAX_HOST_PORTS; ++p)
+                port_pad_trace_buttons(now, PORT_PAD_TRACE_SDL, p,
+                                       snapshot[p].buttons, snapshot[p].press_down);
+        }
         if (first) { first = 0; port_pad_init_ok=1; SDL_SemPost(port_pad_ready); }
         SDL_Delay(4);
     }
@@ -223,9 +262,13 @@ static void pad_init_backend(void)
 {
     /* The port has its own entry point and does not link SDL2main. */
     SDL_SetMainReady();
+    port_pad_trace_enabled = port_input_flag_enabled(getenv("PORT_PAD_TRACE"));
+    SDL_AtomicSet(&port_pad_trace_count, 0);
     for (int p = 0; p < PAD_MAX_HOST_PORTS; ++p) {
         port_pad_neutral(&port_pad_snapshot[p]);
         port_pad_neutral(&s_host_state[p]);
+        SDL_AtomicSet(&port_pad_trace_previous[PORT_PAD_TRACE_SDL][p], -1);
+        SDL_AtomicSet(&port_pad_trace_previous[PORT_PAD_TRACE_GUEST][p], -1);
     }
     memset(port_pad_rumble_supported,0,sizeof port_pad_rumble_supported);
     memset(port_pad_rumble, 0, sizeof port_pad_rumble);
