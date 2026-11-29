@@ -29,7 +29,7 @@ def prepare(text):
         if anchor not in old:
             raise ValueError('Pinned legacy texture uploader changed: '+anchor)
     root=Path(__file__).resolve().parents[1]
-    text=text[:begin]+(root/'port/renderer_mip_uploads.inc').read_text(encoding='utf-8')+text[end:]
+    text=text[:begin]+(root/'port/renderer/textures/mip_uploads.inc').read_text(encoding='utf-8')+text[end:]
     begin=text.index('    /* Release retained texture resources after the shutdown fence. */')
     end=text.index('    port_release_depth_surfaces();',begin)
     if 'free(s_d3d.vp_tex)' not in text[begin:end]:

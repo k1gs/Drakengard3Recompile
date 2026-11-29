@@ -1,10 +1,13 @@
 #include "overlay_window.h"
+#include "../diagnostics/overlay/overlay_painter.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace
 {
-constexpr UINT kTimer = 1, kWidth = 196, kHeight = 126, kCapacity = 32;
+constexpr UINT kTimer = 1, kWidth = port_overlay_painter::kWidth,
+               kHeight = port_overlay_painter::kHeight, kCapacity = 32;
 constexpr double kStallSeconds = 1.5;
 HWND g_target = nullptr, g_overlay = nullptr;
 bool g_requested_visible = false;
@@ -12,6 +15,12 @@ LARGE_INTEGER g_frequency{};
 LARGE_INTEGER g_flip_times[kCapacity]{};
 PortOverlayMetrics g_metrics{};
 unsigned g_sample_count = 0, g_sample_head = 0;
+
+UINT panel_dpi()
+{
+    const UINT dpi = g_target ? GetDpiForWindow(g_target) : 0;
+    return dpi ? dpi : USER_DEFAULT_SCREEN_DPI;
+}
 
 double seconds(LARGE_INTEGER value)
 {
@@ -38,6 +47,11 @@ void clear_stall()
         g_sample_head = 0;
     }
 }
+PortOverlayMetrics snapshot_metrics()
+{
+    clear_stall();
+    return g_metrics;
+}
 bool target_is_foreground()
 {
     if (!g_target || !IsWindowVisible(g_target) || IsIconic(g_target))
@@ -52,9 +66,7 @@ void position_panel()
     RECT client{};
     if (!GetClientRect(g_target, &client))
         return;
-    UINT dpi = GetDpiForWindow(g_target);
-    if (!dpi)
-        dpi = USER_DEFAULT_SCREEN_DPI;
+    const UINT dpi = panel_dpi();
     POINT origin{MulDiv(8, dpi, USER_DEFAULT_SCREEN_DPI), MulDiv(8, dpi, USER_DEFAULT_SCREEN_DPI)};
     ClientToScreen(g_target, &origin);
     SetWindowPos(g_overlay, nullptr, origin.x, origin.y,
@@ -70,46 +82,11 @@ void update_visibility()
         ShowWindow(g_overlay,
                    g_requested_visible && target_is_foreground() ? SW_SHOWNOACTIVATE : SW_HIDE);
 }
-void draw_field(HDC dc, int x, int y, int value_x, const char *label, const char *value,
-                COLORREF color)
-{
-    SetTextColor(dc, color);
-    TextOutA(dc, x, y, label, static_cast<int>(std::strlen(label)));
-    TextOutA(dc, value_x, y, value, static_cast<int>(std::strlen(value)));
-}
 void draw_panel(HDC dc, UINT dpi)
 {
-    RECT bounds{0, 0, MulDiv(kWidth, dpi, USER_DEFAULT_SCREEN_DPI),
-                MulDiv(kHeight, dpi, USER_DEFAULT_SCREEN_DPI)};
-    HBRUSH background = CreateSolidBrush(RGB(12, 16, 22));
-    FillRect(dc, &bounds, background);
-    DeleteObject(background);
-    SetBkMode(dc, TRANSPARENT);
-    HFONT font = CreateFontA(MulDiv(15, dpi, USER_DEFAULT_SCREEN_DPI), 0, 0, 0, FW_NORMAL, FALSE,
-                             FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH, "Consolas");
-    HGDIOBJ previous = SelectObject(dc, font);
-    clear_stall();
-    const int x = MulDiv(10, dpi, USER_DEFAULT_SCREEN_DPI);
-    const int value_x = MulDiv(116, dpi, USER_DEFAULT_SCREEN_DPI);
-    char value[64];
-    std::snprintf(value, sizeof(value), "%llu", g_metrics.guest_flips);
-    draw_field(dc, x, MulDiv(10, dpi, USER_DEFAULT_SCREEN_DPI), value_x, "Flips", value,
-               RGB(118, 206, 255));
-    std::snprintf(value, sizeof(value), "%.1f", g_metrics.fps);
-    draw_field(dc, x, MulDiv(32, dpi, USER_DEFAULT_SCREEN_DPI), value_x, "FPS", value,
-               RGB(230, 236, 242));
-    std::snprintf(value, sizeof(value), "%.1f ms", g_metrics.frametime_ms);
-    draw_field(dc, x, MulDiv(54, dpi, USER_DEFAULT_SCREEN_DPI), value_x, "Frame", value,
-               RGB(230, 236, 242));
-    std::snprintf(value, sizeof(value), "%ux%u", g_metrics.guest_width, g_metrics.guest_height);
-    draw_field(dc, x, MulDiv(76, dpi, USER_DEFAULT_SCREEN_DPI), value_x, "Guest", value,
-               RGB(230, 236, 242));
-    std::snprintf(value, sizeof(value), "%ux%u", g_metrics.output_width, g_metrics.output_height);
-    draw_field(dc, x, MulDiv(98, dpi, USER_DEFAULT_SCREEN_DPI), value_x, "Output", value,
-               RGB(230, 236, 242));
-    SelectObject(dc, previous);
-    DeleteObject(font);
+    const PortOverlayMetrics metrics = snapshot_metrics();
+    port_overlay_painter::paint_hdc(dc, MulDiv(kWidth, dpi, USER_DEFAULT_SCREEN_DPI),
+                                    MulDiv(kHeight, dpi, USER_DEFAULT_SCREEN_DPI), dpi, metrics);
 }
 void paint_panel(HWND window)
 {
@@ -231,6 +208,32 @@ extern "C" int port_overlay_is_visible(void)
 }
 extern "C" PortOverlayMetrics port_overlay_metrics(void)
 {
-    clear_stall();
-    return g_metrics;
+    return snapshot_metrics();
+}
+extern "C" PortOverlayPanel port_overlay_capture_geometry(void)
+{
+    const UINT dpi = panel_dpi();
+    return PortOverlayPanel{static_cast<unsigned>(MulDiv(8, dpi, USER_DEFAULT_SCREEN_DPI)),
+                            static_cast<unsigned>(MulDiv(8, dpi, USER_DEFAULT_SCREEN_DPI)),
+                            static_cast<unsigned>(MulDiv(kWidth, dpi, USER_DEFAULT_SCREEN_DPI)),
+                            static_cast<unsigned>(MulDiv(kHeight, dpi, USER_DEFAULT_SCREEN_DPI)),
+                            static_cast<unsigned>(dpi)};
+}
+extern "C" int port_overlay_capture_enabled(void)
+{
+    const char *value = std::getenv("PORT_OVERLAY_CAPTURE");
+    return value && *value && std::strcmp(value, "0") != 0;
+}
+extern "C" int port_overlay_capture_panel(void *bits, unsigned width, unsigned height,
+                                            unsigned stride, PortOverlayMetrics *snapshot)
+{
+    if (!port_overlay_capture_enabled())
+        return 0;
+    const PortOverlayPanel panel = port_overlay_capture_geometry();
+    if (width != panel.width || height != panel.height)
+        return 0;
+    const unsigned dpi = panel.dpi;
+    const PortOverlayMetrics metrics = snapshot_metrics();
+    if (snapshot) *snapshot = metrics;
+    return port_overlay_painter::paint_bgra(bits, width, height, stride, dpi, metrics) ? 1 : 0;
 }

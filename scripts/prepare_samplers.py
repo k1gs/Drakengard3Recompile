@@ -59,7 +59,7 @@ def prepare(text):
     once('        rd.NumStaticSamplers = PORT_TEXTURE_UNITS; rd.pStaticSamplers = samp;',
          '        rd.NumStaticSamplers = 0; rd.pStaticSamplers = NULL;')
     root = Path(__file__).resolve().parents[1]
-    helper = (root/'port/renderer_samplers.inc').read_text(encoding='utf-8')
+    helper = (root/'port/renderer/textures/samplers.inc').read_text(encoding='utf-8')
     once('static void port_snapshot_textures(', helper+'\nstatic void port_snapshot_textures(')
     anchor='                D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;'
     once(anchor, '                port_bind_samplers(dr,dpso?port_active_fp_samples:1u);\n'+anchor)

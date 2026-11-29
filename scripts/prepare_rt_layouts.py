@@ -36,7 +36,7 @@ def prepare(text):
     text=text[:start]+text[end:]
     start=text.index('static int off_rt_get(u32 off, u32 address, u32 source_pitch, u32 w, u32 h, u32 rsx_fmt)')
     end=text.index('\n}\n',start)+3
-    helper=(root/'port/renderer_rt_layouts.inc').read_text(encoding='utf-8')
+    helper=(root/'port/renderer/surfaces/layouts.inc').read_text(encoding='utf-8')
     text=text[:start]+helper+text[end:]
     start=text.index('static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)')
     end=text.index('\n}\n',start)+3

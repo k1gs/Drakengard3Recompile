@@ -1,12 +1,12 @@
 /* Only the render owner submits to this queue. A ticket covers precisely the
  * work submitted before its Signal, including a preceding Present. */
 static int port_reuse_queue_ticket = 1;
-#include "renderer_queue_consumer.h"
+#include "renderer/queue/consumer.h"
 static PortQueueCause port_queue_cause = PORT_QUEUE_OTHER;
 static const char* const port_queue_cause_names[PORT_QUEUE_CAUSES] = {
     "present", "sema1d70", "sema1d74", "ref50", "sema6c", "zpass", "nv0039", "flip", "other"
 };
-#include "renderer_queue_timestamps.inc"
+#include "renderer/queue/timestamps.inc"
 typedef enum {
     PORT_WAIT_SHARED_REUSE,
     PORT_WAIT_BACKBUFFER,

@@ -1,5 +1,7 @@
 """Keep guest clears ordered and present completed FIFO frames."""
 
+from prepare_frame_capture import prepare as prepare_frame_capture
+
 
 def prepare(text):
     def once(old, new):
@@ -155,4 +157,4 @@ int port_check_present_boundary(void)
     return ok?0:1;
 }
 '''
-    return text
+    return prepare_frame_capture(text)

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([ValidateRange(5,500)][int]$Seconds=30, [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Run='001', [switch]$CaptureFrames, [switch]$CaptureRsx, [switch]$Interactive, [switch]$KeyboardOnly, [Alias('SkipIntro')][switch]$SkipMovies, [ValidateRange(1,600)][int]$CaptureCount=12, [ValidateRange(1,3600)][int]$CaptureEvery=120, [switch]$PixCapture, [string]$Hdd0Root,
+param([ValidateRange(5,500)][int]$Seconds=30, [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Run='001', [switch]$CaptureFrames, [switch]$CaptureOverlay, [switch]$CaptureRsx, [switch]$Interactive, [switch]$KeyboardOnly, [Alias('SkipIntro')][switch]$SkipMovies, [ValidateRange(1,600)][int]$CaptureCount=12, [ValidateRange(1,3600)][int]$CaptureEvery=120, [switch]$PixCapture, [string]$Hdd0Root,
       [string]$GameExecutable = (Join-Path $PSScriptRoot '../build/game/DrakengardRecompile.exe'),
       [ValidateSet('720p','1080p')][string]$VideoMode, [ValidateSet('30','60')][string]$FrameLimit)
 $ErrorActionPreference = 'Stop'
@@ -67,7 +67,7 @@ $diagnostics = @{}
 if ($env:PORT_SPU_PROFILE) { $diagnostics.PORT_SPU_PROFILE=$env:PORT_SPU_PROFILE }
 if ($env:PORT_MSDSP_NATIVE) { $diagnostics.PORT_MSDSP_NATIVE=$env:PORT_MSDSP_NATIVE }
 $diagnosticNames = @(
-    'PORT_VIDEO_MODE', 'PORT_FRAME_LIMIT',
+    'PORT_VIDEO_MODE', 'PORT_FRAME_LIMIT', 'PORT_OVERLAY_CAPTURE',
     'PORT_FIFO_PROFILE', 'PORT_ZPASS_PACKET_COMPARE_TRIGGER',
     'PORT_QUEUE_GPU_PROFILE', 'PORT_SCREEN_COPY_COMPARE_TRIGGER',
     'PORT_ZPASS_BATCH', 'PORT_ZPASS_COMPARE_TRIGGER', 'PORT_VERTEX_COMPARE_TRIGGER', 'PORT_VERTEX_EXPAND_COMPARE_TRIGGER',
@@ -92,7 +92,11 @@ foreach ($name in $diagnosticNames) {
     $value = [Environment]::GetEnvironmentVariable($name, 'Process')
     if ($null -ne $value) { $diagnostics[$name]=$value }
 }
-if ($CaptureFrames) {
+if ($CaptureOverlay) {
+    $values.PORT_OVERLAY_CAPTURE = '1'
+    $diagnostics.PORT_OVERLAY_CAPTURE = '1'
+}
+if ($CaptureFrames -or $CaptureOverlay) {
     # Renderer GPU readback, scoped to this child and this ignored run directory.
     $values.CELLMARK_DUMP="$CaptureCount"
     $values.CELLMARK_DUMP_EVERY="$CaptureEvery"

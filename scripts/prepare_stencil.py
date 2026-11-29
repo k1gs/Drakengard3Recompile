@@ -17,7 +17,7 @@ def prepare(text):
     once('    u32 depth_key;', '    u32 depth_key;\n    PortStencilKey stencil_key;',2)
     once('    u32 sc_x, sc_y, sc_w, sc_h;', '    u32 sc_x, sc_y, sc_w, sc_h;\n    u32 stencil_ref;')
     root=Path(__file__).resolve().parents[1]
-    helper=(root/'port/renderer_stencil.inc').read_text(encoding='utf-8')
+    helper=(root/'port/renderer/surfaces/stencil.inc').read_text(encoding='utf-8')
     once('static void port_snapshot_textures(',helper+'\nstatic void port_snapshot_textures(')
     once('    port_snapshot_depth(dr,s_d3d.current_rsx_state);',
          '    port_snapshot_depth(dr,s_d3d.current_rsx_state);\n    port_snapshot_stencil(dr,s_d3d.current_rsx_state);')

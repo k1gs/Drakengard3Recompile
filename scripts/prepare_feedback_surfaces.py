@@ -37,7 +37,7 @@ static ID3D12PipelineState* port_find_fp_pso(''')
          '    s_d3d.vp_fp[s_d3d.vp_fp_n].sample_mask=port_active_fp_samples;\n'
          '    s_d3d.vp_fp[s_d3d.vp_fp_n].pso     = pso;')
     root = Path(__file__).resolve().parents[1]
-    helper = (root/'port/renderer_feedback.inc').read_text(encoding='utf-8')
+    helper = (root/'port/renderer/surfaces/feedback.inc').read_text(encoding='utf-8')
     fixture = (root/'port/checks/feedback_surfaces_gpu.inc').read_text(encoding='utf-8')
     once('static void render_frame(void)',helper+'\n'+fixture+'\nstatic void render_frame(void)')
     once('    wait_for_gpu();\n\n    /* Compile the real vertex program',

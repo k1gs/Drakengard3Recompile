@@ -53,7 +53,7 @@ def renderer(text):
         memcpy((char*)ts + gamma_offset, masks, sizeof(masks));
 ''' + write)
     hook = 'static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)\n{'
-    text = replace_once(text, hook, '#include "renderer_texture_gamma.inc"\n\n' + hook)
+    text = replace_once(text, hook, '#include "renderer/textures/gamma.inc"\n\n' + hook)
     return text + '\n#include "checks/texture_readout.inc"\n'
 
 

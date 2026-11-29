@@ -9,7 +9,7 @@ def prepare(text):
         text = text.replace(old, new)
 
     walker = "static void gcm_rsx_process_fifo_unlocked(void)\n{"
-    replace(walker, '#include "gcm_constant_packet.inc"\n'
+    replace(walker, '#include "rsx/fifo/constant_packet.inc"\n'
             '#include "checks/gcm_constant_packet.inc"\n\n' + walker)
     packet = "            int port_flip_boundary = 0;"
     replace(packet, """            if (!s_sema_resume_arg &&

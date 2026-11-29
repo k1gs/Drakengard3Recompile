@@ -3,6 +3,9 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
+
+extern "C" bool port_check_frame_capture(const PortOverlayMetrics &before);
 
 static bool has_text(const unsigned char* bits, int width, int height, int row)
 {
@@ -72,6 +75,24 @@ extern "C" int port_check_overlay(void)
     bool painted_rows = m.output_width == 640 && m.output_height == 360 && m.guest_flips == 8;
     for (int row : {10, 32, 54, 76, 98})
         painted_rows &= has_text(static_cast<const unsigned char*>(bits), panel.right, panel.bottom, row);
+    const PortOverlayPanel geometry = port_overlay_capture_geometry();
+    std::vector<unsigned char> capture_bits(static_cast<size_t>(geometry.width) * geometry.height * 4u);
+    _putenv_s("PORT_OVERLAY_CAPTURE", "1");
+    PortOverlayMetrics capture_metrics{};
+    const bool captured = port_overlay_capture_panel(capture_bits.data(), geometry.width,
+                                                     geometry.height, geometry.width * 4,
+                                                     &capture_metrics) != 0;
+    const bool geometry_ok = geometry.x == MulDiv(8, geometry.dpi, USER_DEFAULT_SCREEN_DPI) &&
+                             geometry.y == geometry.x &&
+                             geometry.width == MulDiv(196, geometry.dpi, USER_DEFAULT_SCREEN_DPI) &&
+                             geometry.height == MulDiv(126, geometry.dpi, USER_DEFAULT_SCREEN_DPI) &&
+                             geometry.dpi != 0;
+    const bool capture_state = capture_metrics.guest_flips == m.guest_flips &&
+                               capture_metrics.guest_width == m.guest_width;
+    const bool frame_capture = port_check_frame_capture(m);
+    bool capture_rows = captured;
+    for (int row : {10, 32, 54, 76, 98})
+        capture_rows &= has_text(capture_bits.data(), geometry.width, geometry.height, row);
     SelectObject(memory_dc, old_bitmap);
     DeleteObject(bitmap);
     DeleteDC(memory_dc);
@@ -100,14 +121,14 @@ extern "C" int port_check_overlay(void)
         DestroyWindow(second);
     std::fprintf(stderr,
                  "[compat-check] overlay fps=%d clock=%d paint=%d stall=%d hidden=%d stop=%d "
-                 "restart=%d %s\n",
-                 rate && first_zero, clock, painted_rows, stall,
-                 hidden_while_target_hidden && still_hidden, stopped, restarted && fresh,
-                 (rate && first_zero && clock && painted_rows && stall &&
+                 "capture=%d restart=%d %s\n",
+                 rate && first_zero, clock, painted_rows && capture_rows && geometry_ok && capture_state, stall,
+                 hidden_while_target_hidden && still_hidden, stopped, captured, restarted && fresh,
+                 (rate && first_zero && clock && painted_rows && capture_rows && geometry_ok && capture_state && frame_capture && stall &&
                   hidden_while_target_hidden && still_hidden && stopped && restarted && fresh)
                      ? "PASS"
                      : "FAIL");
-    return (rate && first_zero && clock && painted_rows && stall && hidden_while_target_hidden &&
+    return (rate && first_zero && clock && painted_rows && capture_rows && geometry_ok && capture_state && frame_capture && stall && hidden_while_target_hidden &&
             still_hidden && stopped && restarted && fresh)
                ? 0
                : 1;

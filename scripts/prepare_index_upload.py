@@ -9,7 +9,7 @@ def prepare(text):
             raise ValueError('Pinned vertex upload anchor changed: ' + old[:100])
         text = text.replace(old, new)
 
-    replace('#include <initguid.h>', '#include <initguid.h>\n#include "renderer_vertex_inputs.inc"')
+    replace('#include <initguid.h>', '#include <initguid.h>\n#include "renderer/vertices/inputs.inc"')
     replace('typedef struct { float v[4]; } VPSlot;', '')
     replace('    u32 vb_byte_offset; /*', '''    u32 first_index, index_count;
     u32 uploaded_snapshots;
@@ -21,7 +21,7 @@ def prepare(text):
     u32 input_generation;
     int uses_c03;''')
     replace('    int                   vp_ready;', '    PortVertexInputs      primary_inputs;\n    int                   vp_ready;')
-    replace('static D3D12State s_d3d;', 'static D3D12State s_d3d;\n#include "renderer_index_upload.inc"')
+    replace('static D3D12State s_d3d;', 'static D3D12State s_d3d;\n#include "renderer/vertices/index_upload.inc"')
     layout = '    D3D12_INPUT_ELEMENT_DESC il[16];'
     primary_layout = layout + '\n    for (int _e'
     replace(primary_layout, '    PortVertexInputs primary_inputs = port_reflect_vertex_inputs(vb);\n' + primary_layout)

@@ -17,7 +17,7 @@ def prepare(text):
 
     start = text.index('static void wait_for_gpu(void)\n{')
     end = text.index('\n}', text.index('static void move_to_next_frame(void)\n{', start)) + 2
-    text = text[:start] + '#include "renderer_queue_fence.inc"\n' + text[end:]
+    text = text[:start] + '#include "renderer/queue/fence.inc"\n' + text[end:]
 
     # Match only the production queue, excluding independently owned GPU tests.
     execute = r's_d3d\.cmd_queue->lpVtbl->ExecuteCommandLists\(s_d3d\.cmd_queue,\s*1,\s*(\w+)\);'

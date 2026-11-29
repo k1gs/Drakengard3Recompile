@@ -38,5 +38,5 @@ def prepare(text):
         replace(f'getenv("{name}")', options + field)
 
     anchor = '#include <d3dcompiler.h>'
-    replace(anchor, anchor + '\n#include "renderer_options.inc"')
+    replace(anchor, anchor + '\n#include "renderer/options.inc"')
     return text

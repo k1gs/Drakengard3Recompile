@@ -54,7 +54,7 @@ def prepare(text):
                     continue;
                 }
 ''' + text[end:]
-    helper = (root / 'port/renderer_clear.inc').read_text(encoding='utf-8')
+    helper = (root / 'port/renderer/surfaces/clear.inc').read_text(encoding='utf-8')
     check = (root / 'port/checks/clear_gpu.inc').read_text(encoding='utf-8')
     once('static void render_frame(void)', helper + '\nstatic void render_frame(void)')
     once('    /* Release D3D12 resources */',

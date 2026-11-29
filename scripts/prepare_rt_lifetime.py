@@ -10,7 +10,7 @@ def prepare(text):
         text = text.replace(old, new)
 
     root = Path(__file__).resolve().parents[1]
-    helper = (root / 'port/renderer_rt_lifetime.inc').read_text(encoding='utf-8')
+    helper = (root / 'port/renderer/surfaces/lifetime.inc').read_text(encoding='utf-8')
     once('static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)',
          helper + '\nstatic int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)')
     once('    wait_for_gpu();\n    port_samplers_begin_batch();',

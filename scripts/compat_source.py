@@ -1,5 +1,10 @@
 """Shared file handling for build-local compatibility sources."""
 import re
+from pathlib import Path
+
+
+def read_port_source(relative_path):
+    return (Path(__file__).resolve().parents[1] / 'port' / relative_path).read_text(encoding='utf-8')
 
 
 def resolve_local_includes(text, source, sdk):

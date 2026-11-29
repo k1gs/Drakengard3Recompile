@@ -17,7 +17,7 @@ def prepare(text):
     once('    u32 rt_fmt;', '    struct { u32 address, pitch; } color[4];\n    u8 rt_display;\n    u32 rt_fmt;')
     once('    u32                   dxgi;',
          '    u32                   address, source_pitch;\n    u32                   dxgi;')
-    helper = (root / 'port/renderer_color_surfaces.inc').read_text(encoding='utf-8')
+    helper = (root / 'port/renderer/surfaces/color.inc').read_text(encoding='utf-8')
     once('static void port_snapshot_textures(', helper + '\nstatic void port_snapshot_textures(')
     once('static void port_snapshot_textures(D3D12DrawRecord* dr)\n{',
          'static void port_snapshot_textures(D3D12DrawRecord* dr)\n{\n    port_snapshot_color(dr,s_d3d.current_rsx_state);')

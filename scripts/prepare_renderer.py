@@ -1,8 +1,8 @@
 """Build-local renderer fixes, capture diagnostics and CPU contract fixtures."""
 import re
 from pathlib import Path
-from prepare_texcoord_varyings import prepare_draw_output_mask, prepare_fragment_inputs, prepare_vertex_outputs
-from prepare_fragment_precision import prepare as prepare_fragment_precision
+from prepare_fragment_shader import prepare as prepare_fragment_shader
+from prepare_texcoord_varyings import prepare_draw_output_mask
 import prepare_texture_gamma
 from prepare_texture_units import prepare as prepare_texture_units
 from prepare_frame_boundaries import prepare as prepare_frame_boundaries
@@ -24,53 +24,12 @@ from prepare_clear import prepare as prepare_clear
 from prepare_color_surfaces import prepare as prepare_color_surfaces
 from prepare_rt_layouts import prepare as prepare_rt_layouts
 from prepare_renderer_options import prepare as prepare_renderer_options
-from compat_source import resolve_local_includes
+from compat_source import read_port_source, resolve_local_includes
 
 
 def prepare(sdk, output):
-    # Source and destination indices are six bits. Initialize all lanes in
-    # both files without asking FXC to unroll 64 loop iterations per shader.
-    fp_source=sdk/'libs/video/rsx_fp_decompiler.c'
-    prepare_vertex_outputs(sdk, output)
-    fp_text=prepare_fragment_inputs(fp_source.read_text(encoding='utf-8'))
-    # The masked register write must select a lane without arithmetic on the
-    # inactive value. A lerp can propagate NaNs/Infs or round an active value.
-    for old, new in (
-        ('''                        /* Per-component select gated by the CC sign test.
-                         * lerp(dst, _v, mask) == mask ? _v : dst since the
-                         * mask is exactly 0.0/1.0 from the bool->float cast. */''',
-         '                        /* Select register lanes by the CC sign test. */'),
-        (r'''                                 "      float4 _p = (float4)((cc%u).%s %s (float4)0.0);\n"
-                                 "      %s[%u].%s = lerp(%s[%u].%s, _v.%s, _p.%s);\n",
-                                 cc_read, cswz, cmp_op,
-                                 reg, dst_idx, m, reg, dst_idx, m, m, m);''',
-         r'''                                 "      bool4 _p = (cc%u).%s %s (float4)0.0;\n"
-                                 "      %s[%u].%s = _p.%s ? _v.%s : %s[%u].%s;\n",
-                                 cc_read, cswz, cmp_op,
-                                 reg, dst_idx, m, m, m, reg, dst_idx, m);'''),
-    ):
-        if fp_text.count(old) != 1:
-            raise ValueError('Pinned fragment predicate emission changed')
-        fp_text = fp_text.replace(old, new)
-    for old,new in (
-        ('float4 r[48]; float4 h[48];',
-         'float4 r[64] = (float4[64])0; float4 h[64] = (float4[64])0;'),
-        (r'        "    [unroll] for (int _i = 0; _i < 48; _i++) { r[_i] = (float4)0; h[_i] = (float4)0; }\n"',
-         ''),
-    ):
-        if fp_text.count(old)!=1:
-            raise ValueError('Pinned fragment register declaration changed: '+old)
-        fp_text=fp_text.replace(old,new)
-    # DDX and DDY take the derivative of the swizzled, modified source.
-    # The common writeback applies the destination mask, scale and predicate.
-    arithmetic = '        case OP_FRC: snprintf(rhs, sizeof(rhs), "frac(%s)", a); break;'
-    if fp_text.count(arithmetic) != 1:
-        raise ValueError('Pinned fragment arithmetic anchor changed')
-    fp_text = fp_text.replace(arithmetic, arithmetic + '''
-        case OP_DDX: snprintf(rhs, sizeof(rhs), "ddx(%s)", a); break;
-        case OP_DDY: snprintf(rhs, sizeof(rhs), "ddy(%s)", a); break;''')
-    fp_text = prepare_fragment_precision(fp_text)
-    fp_text = prepare_texture_gamma.fragment(fp_text)
+    # Keep stable decompiler preparation separate from renderer orchestration.
+    fp_text = prepare_fragment_shader(sdk, output)
     fp_target=output/'rsx_fp_decompiler_compat.c'
     if not fp_target.exists() or fp_target.read_text(encoding='utf-8')!=fp_text:
         fp_target.write_text(fp_text,encoding='utf-8')
@@ -241,28 +200,8 @@ static void screen_copy_capture(u32 fi)
             'VPVSEntry*            vp_vs;\n    int                   vp_vs_capacity;')
     # Keep one owned bytecode entry per compiled program until shutdown.
     # A FIFO fence retires a batch, not the shaders used by subsequent frames.
-    cache_helper=r'''
-static void port_release_vs_cache(void)
-{
-    for(int i=0;i<s_d3d.vp_vs_n;i++)
-        if(s_d3d.vp_vs[i].vs) s_d3d.vp_vs[i].vs->lpVtbl->Release(s_d3d.vp_vs[i].vs);
-    free(s_d3d.vp_vs);s_d3d.vp_vs=NULL;
-    s_d3d.vp_vs_n=0;s_d3d.vp_vs_capacity=0;
-}
-
-static int vp_reserve_vs_slot(void)
-{
-    if (s_d3d.vp_vs_n < s_d3d.vp_vs_capacity) return s_d3d.vp_vs_n++;
-    int capacity=s_d3d.vp_vs_capacity+VP_VS_CACHE;
-    VPVSEntry* entries=(VPVSEntry*)realloc(s_d3d.vp_vs,sizeof(VPVSEntry)*(size_t)capacity);
-    if(!entries) { fprintf(stderr,"[VP] shader cache allocation failed\n");abort(); }
-    memset(entries+s_d3d.vp_vs_capacity,0,sizeof(VPVSEntry)*(size_t)(capacity-s_d3d.vp_vs_capacity));
-    s_d3d.vp_vs=entries;s_d3d.vp_vs_capacity=capacity;
-    return s_d3d.vp_vs_n++;
-}
-
-'''
-    replace('static int vp_get_vs(const rsx_state* st)',cache_helper+'static int vp_get_vs(const rsx_state* st)')
+    anchor = 'static int vp_get_vs(const rsx_state* st)'
+    replace(anchor, '\n' + read_port_source('renderer/shaders/vertex_cache.inc') + '\n' + anchor)
     replace('    /* Release D3D12 resources */',
             '    port_release_vs_cache();\n\n    /* Release D3D12 resources */')
     replace('''    int slot;
@@ -317,55 +256,8 @@ static int vp_get_vs(const rsx_state* st)''')
             '    u32 vs_hash;\n    int vs_idx;         /* VPVSEntry slot')
     replace('dr->vs_idx = vp_get_vs(s_d3d.current_rsx_state);',
             'dr->vs_idx = vp_get_vs(s_d3d.current_rsx_state);\n            dr->vs_hash = dr->vs_idx>=0 ? s_d3d.vp_vs[dr->vs_idx].hash : 0;',3)
-    fp_helper=r'''
-#define PORT_FP_PROGRAM_BYTES 16384u
-#define PORT_FP_CONSTANT_CAPACITY (PORT_FP_PROGRAM_BYTES/32u)
-static int port_collect_guest_fp(const u8* ucode,u32 bytes,float* out)
-{
-    rsx_fp_constant_block block;
-    int count=rsx_fp_collect_constants(ucode,bytes,&block);
-    if(count<0 || (u32)count>PORT_FP_CONSTANT_CAPACITY) {
-        extern uint8_t* vm_base;
-        uintptr_t off=(uintptr_t)ucode-(uintptr_t)vm_base;
-        u32 extended=bytes;
-        if(off>=0xC0000000u && off<0xCFFF0000u) extended=16384;
-        fprintf(stderr,"[FP] malformed/oversized constant bank count=%d vmoff=%08llX limit=%u extended_size=%u\n",
-            count,(unsigned long long)off,bytes,rsx_fp_program_size(ucode,extended));
-        const char* dir=getenv("RSX_CAP_DIR");
-        if(dir) {
-            char path[512];CreateDirectoryA(dir,NULL);
-            snprintf(path,sizeof(path),"%s/invalid_fp_%08llX.ucode",dir,(unsigned long long)off);
-            FILE* f=fopen(path,"wb");if(f) { fwrite(ucode,1,extended,f);fclose(f); }
-        }
-        abort();
-    }
-    memset(out,0,PORT_FP_CONSTANT_CAPACITY*16);
-    memcpy(out,block.values,(size_t)count*16);
-    return count;
-}
-static int port_decompile_guest_fp(const u8* ucode,u32 bytes,int exp32,u32 cube_mask,char* out,u32 size)
-{
-    u32 count=0;
-    int n=rsx_fp_decompile_buffered_ex(ucode,bytes,exp32?0x40u:0u,cube_mask,out,size,&count);
-    if(n<=0) return n;
-    if(count>PORT_FP_CONSTANT_CAPACITY) { fprintf(stderr,"[FP] constant bank overflow: %u slots\n",count);abort(); }
-    /* Keep the existing per-draw b1 allocation: four texture-scale rows,
-     * alpha-test row, then 512 exact inline-constant rows. The modern SDK
-     * decompiler otherwise puts constants first in a variable-size bank. */
-    char* begin=strstr(out,"cbuffer PSConstants : register(b1) {");
-    char* end=begin?strstr(begin,"};\n"):NULL;
-    if(!end) { fprintf(stderr,"[FP] buffered cbuffer declaration missing\n");abort(); }
-    end+=3;
-    const char layout[]="cbuffer PSConstants : register(b1) {\n"
-        "    float4 rsx_texscale[4];\n    float4 rsx_alphatest;\n    float4 fp_constants[512];\n};\n";
-    size_t tail=strlen(end)+1;
-    if((size_t)(begin-out)+sizeof(layout)-1+tail>size) return -1;
-    memmove(begin+sizeof(layout)-1,end,tail);memcpy(begin,layout,sizeof(layout)-1);
-    return n;
-}
-
-'''
-    replace('static ID3D12PipelineState* vp_get_fp_pso(',fp_helper+'static ID3D12PipelineState* vp_get_fp_pso(')
+    anchor = 'static ID3D12PipelineState* vp_get_fp_pso('
+    replace(anchor, '\n' + read_port_source('renderer/shaders/fragment_program.inc') + '\n' + anchor)
     replace('rsx_fp_extract_consts(vm_base + foff, 4096, &ts[20], 64);',
             'port_collect_guest_fp(vm_base + foff, 4096, &ts[20]);')
     replace('int n = rsx_fp_decompile(vm_base + off, 4096, RSX_FP_CTRL_AUTO, hlsl, sizeof(hlsl));',
@@ -418,61 +310,8 @@ static u32 rsx_cull_key(''')
             's_d3d.vp_fp[s_d3d.vp_fp_n].cube_mask = cube_mask;\n    s_d3d.vp_fp[s_d3d.vp_fp_n].depth_key = depth_key;')
     # Guest FP addresses are transient upload locations, not shader identity.
     # Keep address-dependent SDK diagnostics isolated if explicitly enabled.
-    key_helper=r'''
-static u32 port_fp_address_key(u32 address)
-{
-    static int addressed=-1;
-    if(addressed<0) addressed=getenv("FP_ONE") || getenv("FP_KILL") ||
-        getenv("FP_SHOW") || getenv("FP_IDCOLOR") || getenv("FP_TEX_FP");
-    return addressed ? address : 0;
-}
-
-static ID3D12PipelineState* port_find_fp_pso(const VPFPEntry* key)
-{
-    for(int i=0;i<s_d3d.vp_fp_n;i++) {
-        const VPFPEntry* q=&s_d3d.vp_fp[i];
-        /* The compiled VS identity survives relocation in the bytecode cache.
-         * A recycled slot is distinguished by vs_hash, never by its index. */
-        if(q->fp_addr==key->fp_addr &&
-           q->vs_hash==key->vs_hash && q->gen==key->gen &&
-           q->blend==key->blend && q->nrt==key->nrt && q->rtfmt==key->rtfmt &&
-           q->exp32==key->exp32 && q->ucode_hash==key->ucode_hash &&
-           q->cmask==key->cmask && q->cull==key->cull &&
-           q->cube_mask==key->cube_mask && q->depth_key==key->depth_key) return q->pso;
-    }
-    return NULL;
-}
-
-int port_check_pipeline_cache(void)
-{
-    if(s_d3d.vp_fp_n) return 2;
-    VPFPEntry key={0};key.fp_addr=port_fp_address_key(0xB781);
-    key.vs_idx=19;key.vs_hash=0x32896AD6;key.gen=1;key.ucode_hash=0x9256A870;
-    key.nrt=1;key.rtfmt=10;key.exp32=1;key.cmask=15;key.cull=5;key.depth_key=15;
-    key.pso=(ID3D12PipelineState*)(uintptr_t)0x1234;
-    s_d3d.vp_fp[0]=key;s_d3d.vp_fp_n=1;
-    int ok=1;unsigned hits=0,misses=0;
-    for(unsigned i=0;i<600;i++) {
-        key.fp_addr=port_fp_address_key(0xB781+0x500*i);
-        /* A program may return in a different slot after VS cache eviction. */
-        key.vs_idx=(int)(i%64);
-        if(port_find_fp_pso(&key)==key.pso) hits++;else ok=0;
-    }
-    /* Each compile-time state field must continue to distinguish pipelines. */
-#define CHECK_KEY_FIELD(field) do { key=s_d3d.vp_fp[0];key.field++; \
-    if(!port_find_fp_pso(&key)) misses++;else ok=0; } while(0)
-    CHECK_KEY_FIELD(vs_hash);CHECK_KEY_FIELD(gen);
-    CHECK_KEY_FIELD(blend);CHECK_KEY_FIELD(nrt);CHECK_KEY_FIELD(rtfmt);
-    CHECK_KEY_FIELD(exp32);CHECK_KEY_FIELD(ucode_hash);CHECK_KEY_FIELD(cmask);
-    CHECK_KEY_FIELD(cull);CHECK_KEY_FIELD(cube_mask);CHECK_KEY_FIELD(depth_key);
-#undef CHECK_KEY_FIELD
-    memset(&s_d3d.vp_fp[0],0,sizeof(VPFPEntry));s_d3d.vp_fp_n=0;
-    fprintf(stderr,"[compat-check] pipeline cache relocated hits=%u state misses=%u %s\n",hits,misses,ok?"PASS":"FAIL");
-    return ok?0:1;
-}
-
-'''
-    replace('static ID3D12PipelineState* vp_get_fp_pso(',key_helper+'static ID3D12PipelineState* vp_get_fp_pso(')
+    anchor = 'static ID3D12PipelineState* vp_get_fp_pso('
+    replace(anchor, '\n' + read_port_source('renderer/shaders/fragment_cache.inc') + '\n' + read_port_source('checks/pipeline_cache.inc') + '\n' + anchor)
     begin=text.index('    for (int i = 0; i < s_d3d.vp_fp_n; i++)',text.index('static ID3D12PipelineState* vp_get_fp_pso('))
     end=text.index('    s_perf_pso_miss++;',begin)
     original=text[begin:end]
@@ -808,7 +647,7 @@ static int port_current_display_ready(void)
     replace('rsx_fetch_attrib(state, i, vi, out16[i].v);',
             'port_fetch_attrib(state, i, vi, out16[i].v);')
     replace('/* Indexed variants of the VP-path uploads. */',
-            '#include "renderer_indexed_vertices.inc"\n#include "checks/indexed_vertices.inc"')
+            '#include "renderer/vertices/indexed.inc"\n#include "checks/indexed_vertices.inc"')
     replace('''      for (u32 k = 0; k < count; k++)
           read_vp_vertex(state, read_guest_index(state, first + k), &out[k*16]);
       if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }''',
@@ -936,13 +775,13 @@ static LRESULT CALLBACK d3d12_wndproc(''')
         raise ValueError('Pinned display RT assignments changed')
     text=prepare_rt_layouts(text)
     replace('    int   is_clear;', '    u64   zpass_epoch;\n    int   is_clear;')
-    zpass=(Path(__file__).resolve().parents[1]/'port/renderer_zpass.inc').read_text(encoding='utf-8')
-    replace('#include <d3dcompiler.h>', '#include <d3dcompiler.h>\n#include "renderer_shader_work.inc"')
+    zpass=(Path(__file__).resolve().parents[1]/'port/renderer/surfaces/zpass.inc').read_text(encoding='utf-8')
+    replace('#include <d3dcompiler.h>', '#include <d3dcompiler.h>\n#include "renderer/diagnostics/shader_work.inc"')
     replace('            port_emit_texture_perf_window();',
             '            port_emit_texture_perf_window();\n            port_zpass_emit_perf();\n'
             '            port_emit_shader_work();\n            port_update_perf_comparisons();')
     replace('static void port_rt_storage_release(void)\n{',
-            '#include "renderer_perf_comparison.inc"\n' + zpass + '\nstatic void port_rt_storage_release(void)\n{')
+            '#include "renderer/diagnostics/perf_comparison.inc"\n' + zpass + '\nstatic void port_rt_storage_release(void)\n{')
     for record, count in (('dr->', 3), ('s_d3d.draws[s_d3d.draw_count].', 2)):
         pattern=rf'(?m)^([ ]*)({re.escape(record)}is_clear[ ]*= 0;)'
         text, actual=re.subn(pattern, lambda match:
@@ -962,7 +801,7 @@ static LRESULT CALLBACK d3d12_wndproc(''')
             '    port_zpass_resolve();\n    s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);\n    ID3D12CommandList* cmd_lists[]')
     replace('    port_rt_storage_release();\n    /* Release D3D12 resources */',
             '    port_zpass_release();\n    port_rt_storage_release();\n    /* Release D3D12 resources */')
-    depth_alias=(Path(__file__).resolve().parents[1]/'port/renderer_depth_alias.inc').read_text(encoding='utf-8')
+    depth_alias=(Path(__file__).resolve().parents[1]/'port/renderer/surfaces/depth_alias.inc').read_text(encoding='utf-8')
     replace('static void port_resolve_texture_unit(D3D12DrawRecord* dr,u32 _d,int _u)',
             depth_alias+'\nstatic void port_resolve_texture_unit(D3D12DrawRecord* dr,u32 _d,int _u)')
     replace('            dr->tex_rt[_u] = -1;dr->tex_resource[_u]=NULL;',

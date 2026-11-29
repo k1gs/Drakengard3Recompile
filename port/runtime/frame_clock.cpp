@@ -3,6 +3,7 @@
 #include "fifo_profile.h"
 #include "video_mode.h"
 #include "overlay_window.h"
+#include "../diagnostics/frame_capture.h"
 #include "cellGcmSys.h"
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,7 @@ extern "C"
 
 static volatile LONG g_frames_presented = 0;
 static bool overlay_active;
+static bool capture_overlay;
 
 /* Frames handed to the backend at a guest FLIP boundary -- one per frame the
  * guest actually finished. The presents made before the guest's first flip, so
@@ -40,9 +42,13 @@ static void present_guest_frame(void)
         cellGcmGetDisplayInfo(cellGcmGetCurrentDisplayBufferId()) : nullptr;
     const unsigned width = display ? display->width : 0;
     const unsigned height = display ? display->height : 0;
+    if (capture_overlay)
+        port_capture_begin_guest_present();
     rsx_d3d12_backend_present();
     if (overlay_active)
         port_overlay_guest_flip(width, height);
+    if (capture_overlay)
+        port_capture_end_guest_present();
     cellGcmTickFlip();
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which is not an atomic increment. */
@@ -57,8 +63,10 @@ static DWORD WINAPI frame_clock(LPVOID)
 
     const PortVideoMode mode = port_video_mode();
     int rsx_ok = (rsx_d3d12_backend_init(mode.width, mode.height, title) == 0);
-    if (rsx_ok && IsWindowVisible(port_rsx_window()))
+    const bool capture_requested = port_overlay_capture_enabled() != 0;
+    if (rsx_ok && (IsWindowVisible(port_rsx_window()) || capture_requested))
         overlay_active = port_overlay_start(port_rsx_window()) != 0;
+    capture_overlay = overlay_active && capture_requested;
     fprintf(stderr, "[rsx] %s backend init %s\n", "D3D12", rsx_ok ? "OK -- window open" : "FAILED");
 
     unsigned last_flip = 0;

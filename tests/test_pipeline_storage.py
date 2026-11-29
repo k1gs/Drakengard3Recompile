@@ -10,8 +10,10 @@ from prepare_renderer import prepare as prepare_renderer
 
 class PipelineStoragePreparationTests(unittest.TestCase):
     def test_cmake_tracks_pipeline_storage_preparation_script(self):
-        cmake = (ROOT / 'port/CMakeLists.txt').read_text(encoding='utf-8')
-        self.assertIn('prepare_pipeline_storage.py', cmake)
+        port = ROOT / 'port'
+        self.assertIn('cmake/PortPreparation.cmake', (port / 'CMakeLists.txt').read_text(encoding='utf-8'))
+        preparation = (port / 'cmake/PortPreparation.cmake').read_text(encoding='utf-8')
+        self.assertIn('prepare_pipeline_storage.py', preparation)
 
     def test_renderer_preparation_is_deterministic_and_embeds_bounded_fp_cache(self):
         sdk = ROOT / 'third_party/ps3recomp'
