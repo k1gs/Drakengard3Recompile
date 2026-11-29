@@ -278,6 +278,37 @@ static int port_check_local_vertex_wrap(rsx_state* state)
     return out[0].v[3] == 0x5a && out[1].v[0] == 0x42;
 }
 
+/* Put both ends of the snapshot at guard pages. A spill into the next guest
+ * field can otherwise go unnoticed when two neighboring fields happen to match. */
+static int port_check_snapshot_vertex_bytes(void)
+{
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    const size_t page = info.dwPageSize;
+    u8* region = VirtualAlloc(NULL, 4 * page, MEM_RESERVE, PAGE_NOACCESS);
+    if (!region) return 0;
+    int ok = VirtualAlloc(region, page, MEM_COMMIT, PAGE_READWRITE) != NULL &&
+             VirtualAlloc(region + 2 * page, page, MEM_COMMIT, PAGE_READWRITE) != NULL;
+    for (u32 bytes = 1; ok && bytes <= 256; ++bytes) {
+        u8* source = region + page - bytes;
+        u8* saved = region + 3 * page - bytes;
+        for (u32 i = 0; i < bytes; ++i) source[i] = (u8)(bytes + i * 17);
+        saved[-1] = 0xa6;
+        memset(saved, 0x35, bytes);
+        ok = !port_snapshot_vertex_bytes(saved, source, bytes, 0) && !memcmp(saved, source, bytes) &&
+             !port_snapshot_vertex_bytes(saved, source, bytes, 0) &&
+             port_snapshot_vertex_bytes(saved, source, bytes, 1);
+        for (u32 i = 0; ok && i < bytes; ++i) {
+            source[i] ^= 0x80;
+            ok = !port_snapshot_vertex_bytes(saved, source, bytes, 1) && !memcmp(saved, source, bytes) &&
+                 port_snapshot_vertex_bytes(saved, source, bytes, 1);
+        }
+        ok = ok && saved[-1] == 0xa6;
+    }
+    VirtualFree(region, 0, MEM_RELEASE);
+    return ok;
+}
+
 /* Put the final source byte next to an inaccessible page. A three-float
  * position and a pair of halfs may end at the last byte of a guest mapping. */
 static int port_check_vertex_decoders(void)
@@ -372,14 +403,15 @@ int port_check_indexed_vertices(void)
     int wrap = port_check_local_vertex_wrap(state);
     int locations = port_check_index_locations(state);
     int filtered = port_check_filtered_vertex_inputs(state);
+    int snapshots = port_check_snapshot_vertex_bytes();
     free(state);
 
     int decoders = port_check_vertex_decoders();
     int ok = short_ok && wide_ok && changed && fresh && interleaved && upload_mid_draw &&
-             remap && wrap && locations && decoders && filtered;
+             remap && wrap && locations && decoders && filtered && snapshots;
     fprintf(stderr, "[compat-check] indexed vertices: BE16=%d BE32=%d in-draw write=%d "
-                    "new draw=%d interleaved=%d MAIN remap=%d LOCAL wrap=%d index locations=%d guarded decode=%d %s\n",
-            short_ok, wide_ok, changed, fresh, interleaved, remap, wrap, locations, decoders, ok ? "PASS" : "FAIL");
+                    "new draw=%d interleaved=%d MAIN remap=%d LOCAL wrap=%d index locations=%d guarded decode=%d snapshot=%d %s\n",
+            short_ok, wide_ok, changed, fresh, interleaved, remap, wrap, locations, decoders, snapshots, ok ? "PASS" : "FAIL");
     fprintf(stderr, "[compat-check] indexed upload mid-draw: %s\n", upload_mid_draw ? "PASS" : "FAIL");
     fprintf(stderr, "[compat-check] filtered vertices live bytes and immediate lanes: %s\n", filtered ? "PASS" : "FAIL");
     return ok ? 0 : 1;

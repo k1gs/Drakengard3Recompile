@@ -3,6 +3,10 @@
  * repeated index. Check the actual guest bytes even on an index hit. */
 enum { PORT_VERTEX_CACHE_SLOTS = 32 };
 
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 typedef void (*PortVertexDecoder)(const u8* source, float out[4]);
 
 typedef struct {
@@ -92,14 +96,33 @@ static void port_vertex_half4(const u8* src, float out[4])
     port_vertex_half2(src + 4, out + 2);
 }
 
-static void port_vertex_unorm8x4(const u8* src, float out[4])
+#if defined(_M_X64) || defined(__SSE2__)
+static inline __m128 port_vertex_byte_lanes(const u8* src)
 {
-    for (unsigned i = 0; i < 4; ++i) out[i] = (float)src[i] / 255.0f;
+    int packed;
+    memcpy(&packed, src, sizeof(packed));
+    __m128i zero = _mm_setzero_si128();
+    __m128i words = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed), zero);
+    return _mm_cvtepi32_ps(_mm_unpacklo_epi16(words, zero));
 }
+#endif
 
 static void port_vertex_uint8x4(const u8* src, float out[4])
 {
+#if defined(_M_X64) || defined(__SSE2__)
+    _mm_storeu_ps(out, port_vertex_byte_lanes(src));
+#else
     for (unsigned i = 0; i < 4; ++i) out[i] = (float)src[i];
+#endif
+}
+
+static void port_vertex_unorm8x4(const u8* src, float out[4])
+{
+#if defined(_M_X64) || defined(__SSE2__)
+    _mm_storeu_ps(out, _mm_div_ps(port_vertex_byte_lanes(src), _mm_set1_ps(255.0f)));
+#else
+    for (unsigned i = 0; i < 4; ++i) out[i] = (float)src[i] / 255.0f;
+#endif
 }
 
 static PortVertexDecoder port_vertex_decoder(u32 type, u32 components)
@@ -208,6 +231,49 @@ static void port_decode_vertex_field(const rsx_state* state, const PortVertexFie
         port_decode_attrib(&state->vertex_attribs[attr], attr, field->components, source, out);
 }
 
+/* Keep short live spans in registers between comparison and snapshot. Both
+ * end loads stay inside the field, even for an unaligned float3 at a page end.
+ * On a new index the previous snapshot can be uninitialized. */
+static int port_snapshot_vertex_bytes(u8* saved, const u8* source, u32 bytes, int same_index)
+{
+    if (bytes == sizeof(u32)) {
+        u32 value;
+        memcpy(&value, source, sizeof(value));
+        if (same_index && !memcmp(saved, &value, sizeof(value))) return 1;
+        memcpy(saved, &value, sizeof(value));
+        return 0;
+    }
+    if (bytes >= sizeof(u64) && bytes <= 2 * sizeof(u64)) {
+        u64 head, tail;
+        size_t end = bytes - sizeof(tail);
+        memcpy(&head, source, sizeof(head));
+        memcpy(&tail, source + end, sizeof(tail));
+        if (same_index && !memcmp(saved, &head, sizeof(head)) &&
+                          !memcmp(saved + end, &tail, sizeof(tail))) return 1;
+        memcpy(saved, &head, sizeof(head));
+        memcpy(saved + end, &tail, sizeof(tail));
+        return 0;
+    }
+#if defined(_M_X64) || defined(__SSE2__)
+    if (bytes > 16 && bytes <= 32) {
+        size_t end = bytes - 16;
+        __m128i head = _mm_loadu_si128((const __m128i*)source);
+        __m128i tail = _mm_loadu_si128((const __m128i*)(source + end));
+        if (same_index) {
+            __m128i a = _mm_cmpeq_epi8(head, _mm_loadu_si128((const __m128i*)saved));
+            __m128i b = _mm_cmpeq_epi8(tail, _mm_loadu_si128((const __m128i*)(saved + end)));
+            if (_mm_movemask_epi8(_mm_and_si128(a, b)) == 0xffff) return 1;
+        }
+        _mm_storeu_si128((__m128i*)saved, head);
+        _mm_storeu_si128((__m128i*)(saved + end), tail);
+        return 0;
+    }
+#endif
+    if (same_index && !memcmp(saved, source, bytes)) return 1;
+    memcpy(saved, source, bytes);
+    return 0;
+}
+
 static unsigned port_refresh_vertex(PortIndexedVertices* cache, const rsx_state* state, u32 index)
 {
     unsigned slot = index % PORT_VERTEX_CACHE_SLOTS;
@@ -240,8 +306,7 @@ static unsigned port_refresh_vertex(PortIndexedVertices* cache, const rsx_state*
         }
         const u8* src = vm_base + ea;
         u8* saved = entry->source + first->snapshot_offset;
-        if (same_index && !memcmp(saved, src, span->bytes)) continue;
-        memcpy(saved, src, span->bytes);
+        if (port_snapshot_vertex_bytes(saved, src, span->bytes, same_index)) continue;
         for (unsigned k = 0; k < span->field_count; ++k)
             port_decode_vertex_field(state, &first[k], entry);
         reused = 0;
@@ -250,12 +315,13 @@ static unsigned port_refresh_vertex(PortIndexedVertices* cache, const rsx_state*
         const PortVertexField* field = &cache->fields[i];
         const u8* src = port_vertex_source(state, field->attribute, index);
         u8* saved = entry->source + field->snapshot_offset;
-        if (same_index && !memcmp(saved, src, field->bytes)) continue;
-        memcpy(saved, src, field->bytes);
+        if (port_snapshot_vertex_bytes(saved, src, field->bytes, same_index)) continue;
         port_decode_vertex_field(state, field, entry);
         reused = 0;
     }
-    rsx_vtx_pos_dbg(state, entry->decoded[0].v, port_vertex_components(&state->vertex_attribs[0]));
+    /* VTX_POS requests the full-input path before the packet is prepared. */
+    if (!cache->inputs)
+        rsx_vtx_pos_dbg(state, entry->decoded[0].v, port_vertex_components(&state->vertex_attribs[0]));
     return reused;
 }
 
