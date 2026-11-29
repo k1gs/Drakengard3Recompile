@@ -15,11 +15,13 @@ A source-only project building toward a complete, playable PC version of **Drake
 
 </div>
 
-> **Native port in development. Gameplay with working controls is not yet confirmed.**
-> The Windows executable renders the intro, plays audio and reaches the main menu.
-> New game loading now passes the previous SPURS initialization failure and reaches
-> a story scene with advancing subtitles. Rendering stability and performance beyond
-> menus remain active work.
+> **Build 412 reaches the opening battle in Chapter 0 on Windows x64.**
+> Zero responds to the Square attack button in the courtyard. Later chapters and a
+> full playthrough still need testing.
+
+![Zero swings her sword at a group of soldiers in the Chapter 0 courtyard, with the health bar and minimap visible](assets/screenshots/chapter-zero-combat.png)
+
+*Chapter 0 combat · 1920×1080 · In-game HUD*
 
 ## The project
 
@@ -37,37 +39,37 @@ Generated game code and local research notes stay outside version control.
 | Area | Verified milestone | Remaining work |
 | --- | --- | --- |
 | Recompilation & runtime | PPU code and embedded SPU modules execute natively on Windows | Broader runtime and game compatibility |
-| Intro & audio | Rendering and playback confirmed; tested movie sections reach about 30 FPS | Validate later playback and transitions |
-| Title & menus | Title screen and main menu reached through normal keyboard input | Rendering stability and extended interaction |
-| New game loading | Corrected taskset initialization; reached a story scene with advancing subtitles | Validate subsequent transitions and loading times |
-| Input | Keyboard test controls and an XInput backend | Physical controller validation and Switch-mode 8BitDo support |
-| Gameplay & performance | A later scene continues rendering after a Start request | Confirm gameplay with control and improve performance beyond menus |
+| Intro & audio | Opening movie, subtitles and audio playback | Check later movie transitions and audio synchronization |
+| Menus | Title screen, save selection, main menu and in-battle item selection | Correct menu rendering in 1080p |
+| New Game | After save selection, New Game plays the story prologue and loads the courtyard | Verify later checkpoints and chapter transitions |
+| Input | Keyboard controls and SDL2 gamepad input, including Switch Pro detection on Windows | Test more physical controllers in extended play |
+| Combat & rendering | Enemies, sword effects, the health bar and minimap render at 1920×1080 | Improve combat frame times and check materials in later scenes |
 
-The latest loading fix preserves the shared taskset argument during SPURS initialization.
-Previously it was discarded, leaving a task's memory allocator with a zero base.
-A bounded, hidden five-minute test continued past that failure after the correction.
-
-The latest verified checkpoint passed **26 native checks and 25 portable tests**.
-These validate specific runtime contracts and tooling; they do not establish complete
-game compatibility. A later scene measured roughly **5-6 FPS with diagnostic tracing
-enabled**, which is not a normal-build gameplay benchmark. The optional native audio
-decoder remains disabled by default.
+The optional native audio decoder remains disabled by default.
 
 ## Rendering progress
 
-Captures from the native Windows build. These show rendering milestones; they do not establish gameplay readiness.
+**Opening movie · 1280×720**
 
-**Title screen**
+| Zero | The dragon |
+| :---: | :---: |
+| ![Zero turns toward the camera, showing the flower over her eye](assets/screenshots/opening-zero.png) | ![Close-up of the white dragon's eye and horns](assets/screenshots/opening-dragon.png) |
 
-![Drakengard 3 title screen](assets/screenshots/native-title-screen.png)
+**Save selection · 1280×720**
 
-*The title screen, captured at approximately 29 FPS during an earlier test.*
+![All five save slots and the button prompts fit on the save selection screen](assets/screenshots/save-selection.png)
 
-**Movie playback**
+At 720p all five slots and their button prompts fit on screen. At 1080p the background
+ends at 1280×720 in the upper left. Part of the logo is cut off and extra button icons appear along the bottom.
 
-![Native movie rendering](assets/screenshots/native-movie-frame.png)
+<details>
+<summary>Combat with the F3 diagnostics overlay · 1920×1080</summary>
 
-*Video rendered from its YUV textures. Correcting framebuffer feedback removed persistent silhouettes and overlapping subtitles from this path.*
+![Zero in combat with the F3 panel showing frame time and the game and window resolutions](assets/screenshots/combat-diagnostics.png)
+
+In this capture the game rendered at 1920×1080 and the window's client area measured 1765×993.
+
+</details>
 
 ## Getting started
 
@@ -125,7 +127,7 @@ Tests run **hidden by default** and close automatically at the requested time li
 
 Add `-Interactive` to open a visible window. Focus it before using the keyboard; **F12** closes an interactive test. Rendering stability is still being investigated, so hidden captures remain the default.
 
-The default render resolution is **1920×1080**. Use `-VideoMode 720p` for the original resolution. The initial window fits the desktop work area. Press **F3** in the game window to hide or show the diagnostics panel. It shows guest flips per second, average frame time over the last 32 flips, total flips, the game display buffer size and the window's client size.
+The default render resolution is **1920×1080**. Use `-VideoMode 720p` for the original resolution. The initial window fits the desktop work area. Press **F3** in the game window to hide or show the diagnostics panel. It shows guest flips per second, average frame time over the last 32 flips, total flips, the game display buffer size and the window's client size. Add `-CaptureOverlay` to include the panel in saved frames.
 
 The original frame limit is **30 FPS**. Use `-FrameLimit 60` to test the higher engine limit. Actual performance depends on the scene. Both video settings apply to the current run.
 
@@ -140,7 +142,7 @@ The original frame limit is **30 FPS**. Use `-FrameLimit 60` to test the higher 
 | 1 / 2 | L2 / R2 |
 | Tab | Select |
 
-`-KeyboardOnly` selects keyboard input even when an XInput controller is connected. An 8BitDo in Switch mode is not supported by the current backend.
+`-KeyboardOnly` selects keyboard input even when a controller is connected. On a gamepad, the bottom face button maps to Cross (confirm) and the right face button maps to Circle (back).
 
 `-SkipIntro` (alias `-SkipMovies`) requests skips through ordinary Start presses while full-screen YUV movies are detected. It releases Start between presses and stops when movie frames stop arriving. The game decides whether a scene is skippable; menus receive no automatic confirmation presses. Engine-rendered scenes require manual input.
 
