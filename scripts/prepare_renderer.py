@@ -3,11 +3,13 @@ import re
 from pathlib import Path
 from prepare_texcoord_varyings import prepare_draw_output_mask, prepare_fragment_inputs, prepare_vertex_outputs
 from prepare_fragment_precision import prepare as prepare_fragment_precision
+import prepare_texture_gamma
 from prepare_texture_units import prepare as prepare_texture_units
 from prepare_frame_boundaries import prepare as prepare_frame_boundaries
 from prepare_texture_cache import prepare as prepare_texture_cache
 from prepare_vertex_fetch import prepare as prepare_vertex_fetch
 from prepare_pipeline_storage import prepare as prepare_pipeline_storage, prepare_prewarm as prepare_pipeline_prewarm
+from prepare_queue_fence import prepare as prepare_queue_fence
 from prepare_depth_surfaces import prepare as prepare_depth_surfaces
 from prepare_feedback_surfaces import prepare as prepare_feedback_surfaces
 from prepare_pix_capture import prepare as prepare_pix_capture
@@ -67,6 +69,7 @@ def prepare(sdk, output):
         case OP_DDX: snprintf(rhs, sizeof(rhs), "ddx(%s)", a); break;
         case OP_DDY: snprintf(rhs, sizeof(rhs), "ddy(%s)", a); break;''')
     fp_text = prepare_fragment_precision(fp_text)
+    fp_text = prepare_texture_gamma.fragment(fp_text)
     fp_target=output/'rsx_fp_decompiler_compat.c'
     if not fp_target.exists() or fp_target.read_text(encoding='utf-8')!=fp_text:
         fp_target.write_text(fp_text,encoding='utf-8')
@@ -1020,6 +1023,8 @@ static int off_rt_get(''')
             '                    (m->Severity<=D3D12_MESSAGE_SEVERITY_ERROR || _printed<80)) {')
     text = '#include "cellGcmSys_compat.h"\n' + text
     text=prepare_renderer_options(text)
+    text=prepare_queue_fence(text)
+    text=prepare_texture_gamma.renderer(text)
     text=resolve_local_includes(text, source, sdk)
     target=output/'rsx_d3d12_backend_compat.c'
     if not target.exists() or target.read_text(encoding='utf-8')!=text:

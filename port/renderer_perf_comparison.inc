@@ -28,11 +28,13 @@ static void port_update_perf_comparisons(void)
 {
     extern void port_gcm_set_zpass_compare_mode(int enabled);
     static PortPerfComparison zpass = {NULL, -1}, indices = {NULL, -1}, expansion = {NULL, -1};
+    static PortPerfComparison queue = {NULL, -1};
     static int initialized;
     if (!initialized) {
         zpass.trigger = getenv("PORT_ZPASS_COMPARE_TRIGGER");
         indices.trigger = getenv("PORT_VERTEX_COMPARE_TRIGGER");
         expansion.trigger = getenv("PORT_VERTEX_EXPAND_COMPARE_TRIGGER");
+        queue.trigger = getenv("PORT_QUEUE_FENCE_COMPARE_TRIGGER");
         initialized = 1;
     }
     int reports_mode = port_next_compare_mode(&zpass, "ZPASS-compare");
@@ -41,4 +43,7 @@ static void port_update_perf_comparisons(void)
     if (index_mode >= 0) port_use_local_index_base = index_mode;
     int expansion_mode = port_next_compare_mode(&expansion, "VP-expand-compare");
     if (expansion_mode >= 0) port_fast_vertex_expansion = expansion_mode;
+    port_emit_queue_stats();
+    int queue_mode = port_next_compare_mode(&queue, "queue-fence-compare");
+    if (queue_mode >= 0) port_reuse_queue_ticket = queue_mode;
 }
