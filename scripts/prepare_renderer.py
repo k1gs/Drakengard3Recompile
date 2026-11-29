@@ -769,19 +769,31 @@ static int port_current_display_ready(void)
       if (perf_on()) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += count; } }''',
             '''      u32 reused = port_expand_indexed_vertices(state, first, count, out);
       if (perf_on()) {
-          s_perf_vtx += perf_now() - _tv;
+          double elapsed = perf_now() - _tv;
+          s_perf_vtx += elapsed;
+          if ((state->index_array_dma & 0xf) == 0) {
+              s_perf_local_indices += count;
+              s_perf_local_vertex_seconds += elapsed;
+          } else {
+              s_perf_main_vertex_seconds += elapsed;
+          }
           s_perf_nverts += count;
           s_perf_indexed += count;
           s_perf_vertex_reuses += reused;
       }
     }''')
     replace('static u64    s_perf_nverts = 0;',
-            'static u64 s_perf_indexed, s_perf_vertex_reuses;\nstatic u64 s_perf_nverts = 0;')
+            '''static u64 s_perf_indexed, s_perf_vertex_reuses, s_perf_local_indices;
+static double s_perf_local_vertex_seconds, s_perf_main_vertex_seconds;
+static u64 s_perf_nverts = 0;''')
     replace('            s_perf_ntex = 0; s_perf_texbytes = 0; s_perf_nverts = 0;',
-            '''            fprintf(stderr, "[VP-indexed] count=%llu reused=%llu\\n",
-                    (unsigned long long)s_perf_indexed, (unsigned long long)s_perf_vertex_reuses);
+            '''            fprintf(stderr, "[VP-indexed] count=%llu reused=%llu local=%llu local_s=%.6f main_s=%.6f\\n",
+                    (unsigned long long)s_perf_indexed, (unsigned long long)s_perf_vertex_reuses,
+                    (unsigned long long)s_perf_local_indices, s_perf_local_vertex_seconds, s_perf_main_vertex_seconds);
             s_perf_indexed = 0;
             s_perf_vertex_reuses = 0;
+            s_perf_local_indices = 0;
+            s_perf_local_vertex_seconds = s_perf_main_vertex_seconds = 0.0;
             s_perf_ntex = 0; s_perf_texbytes = 0; s_perf_nverts = 0;''')
     # These are launch-time diagnostic options. File triggers remain dynamic;
     # the renderer thread snapshots environment values on their first use.
@@ -870,8 +882,9 @@ int port_check_renderer_options(void)
     replace('    int   is_clear;', '    u64   zpass_epoch;\n    int   is_clear;')
     zpass=(Path(__file__).resolve().parents[1]/'port/renderer_zpass.inc').read_text(encoding='utf-8')
     replace('            port_emit_texture_perf_window();',
-            '            port_emit_texture_perf_window();\n            port_zpass_emit_perf();')
-    replace('static void port_rt_storage_release(void)\n{', zpass+'\nstatic void port_rt_storage_release(void)\n{')
+            '            port_emit_texture_perf_window();\n            port_zpass_emit_perf();\n            port_update_perf_comparisons();')
+    replace('static void port_rt_storage_release(void)\n{',
+            '#include "renderer_perf_comparison.inc"\n' + zpass + '\nstatic void port_rt_storage_release(void)\n{')
     for record, count in (('dr->', 3), ('s_d3d.draws[s_d3d.draw_count].', 2)):
         pattern=rf'(?m)^([ ]*)({re.escape(record)}is_clear[ ]*= 0;)'
         text, actual=re.subn(pattern, lambda match:

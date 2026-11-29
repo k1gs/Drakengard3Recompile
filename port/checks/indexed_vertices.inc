@@ -5,7 +5,7 @@ static int port_check_index_stream(rsx_state* state, int short_indices)
     const u32 collision = short_indices ? 35 : 0x10003;
     const u32 indices[] = {9, 3, 4, 3, collision, 3, 4, 3, 5, 3};
     enum { count = sizeof(indices) / sizeof(indices[0]) - 1 };
-    state->index_array_offset = 0x8000;
+    state->index_array_offset = 0x8001; /* RSX indices may be unaligned on the host. */
     state->index_array_dma = short_indices ? 0x10 : 0;
     u8* data = vm_base + cellGcmResolveLocated(1, state->index_array_offset);
 
@@ -30,6 +30,50 @@ static int port_check_index_stream(rsx_state* state, int short_indices)
     }
     /* 3 and collision replace each other; all 32 index bits participate. */
     return reused == 4;
+}
+
+static int port_check_index_locations(rsx_state* state)
+{
+    const u32 io = 0x03200000, page = 0x100000;
+    const u32 ea_a = 0x28000000, ea_b = 0x29000000;
+    const u32 vertices = 0x2000;
+    memset(state->vertex_attribs, 0, sizeof(state->vertex_attribs));
+    rsx_vertex_attrib* position = &state->vertex_attribs[0];
+    position->enabled = 1;
+    position->type = 7;
+    position->size = 1;
+    position->stride = 1;
+    position->offset = vertices;
+    u8* values = vm_base + cellGcmResolveLocated(1, vertices);
+    values[1] = 19;
+    values[2] = 37;
+    values[3] = 53;
+
+    /* The LOCAL and MAIN arrays have the same numeric offset. An unknown
+     * index type retains the scalar reader's four-byte interpretation. */
+    state->index_array_offset = io + 1;
+    state->index_array_dma = 0x20;
+    u8* local = vm_base + cellGcmResolveLocated(1, io + 1);
+    memset(local, 0, 4);
+    local[3] = 1;
+    VPSlot out[16];
+    port_expand_indexed_vertices(state, 0, 1, out);
+    int ok = out[0].v[0] == 19;
+    local[3] = 2;
+    port_expand_indexed_vertices(state, 0, 1, out);
+    ok = ok && out[0].v[0] == 37;
+
+    state->index_array_dma = 0x11;
+    const u8 indices_a[2] = {0, 1}, indices_b[2] = {0, 3};
+    memcpy(vm_base + ea_a + 1, indices_a, sizeof(indices_a));
+    memcpy(vm_base + ea_b + 1, indices_b, sizeof(indices_b));
+    if (cellGcmMapEaIoAddress(ea_a, io, page)) return 0;
+    port_expand_indexed_vertices(state, 0, 1, out);
+    ok = ok && out[0].v[0] == 19;
+    if (cellGcmUnmapIoAddress(io) || cellGcmMapEaIoAddress(ea_b, io, page)) return 0;
+    port_expand_indexed_vertices(state, 0, 1, out);
+    ok = ok && out[0].v[0] == 53;
+    return !cellGcmUnmapIoAddress(io) && ok;
 }
 
 static int port_check_interleaved_vertices(rsx_state* state)
@@ -173,11 +217,12 @@ int port_check_indexed_vertices(void)
     int interleaved = port_check_interleaved_vertices(state);
     int remap = port_check_vertex_remap(state);
     int wrap = port_check_local_vertex_wrap(state);
+    int locations = port_check_index_locations(state);
     free(state);
 
-    int ok = short_ok && wide_ok && changed && fresh && interleaved && remap && wrap;
+    int ok = short_ok && wide_ok && changed && fresh && interleaved && remap && wrap && locations;
     fprintf(stderr, "[compat-check] indexed vertices: BE16=%d BE32=%d in-draw write=%d "
-                    "new draw=%d interleaved=%d MAIN remap=%d LOCAL wrap=%d %s\n",
-            short_ok, wide_ok, changed, fresh, interleaved, remap, wrap, ok ? "PASS" : "FAIL");
+                    "new draw=%d interleaved=%d MAIN remap=%d LOCAL wrap=%d index locations=%d %s\n",
+            short_ok, wide_ok, changed, fresh, interleaved, remap, wrap, locations, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

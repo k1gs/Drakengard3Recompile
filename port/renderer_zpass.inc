@@ -26,30 +26,6 @@ static void port_zpass_emit_perf(void)
     fprintf(stderr, "[ZPASS-batch] groups=%llu reports=%llu\n",
             (unsigned long long)port_zpass_batches, (unsigned long long)port_zpass_batched_reports);
     port_zpass_batches = port_zpass_batched_reports = 0;
-
-    /* An opt-in same-scene comparison starts at a complete PERF boundary.
-     * Reverse the order of each pair to balance drift while the scene runs. */
-    static const char *trigger;
-    static int initialized;
-    static int window = -1;
-    static const int modes[] = {0, 1, 1, 0};
-    if (!initialized) {
-        trigger = getenv("PORT_ZPASS_COMPARE_TRIGGER");
-        initialized = 1;
-    }
-    if (!trigger)
-        return;
-    if (window < 0) {
-        FILE *armed = fopen(trigger, "rb");
-        if (!armed)
-            return;
-        fclose(armed);
-    } else {
-        fprintf(stderr, "[ZPASS-compare] window=%d mode=%d\n", window, modes[(window / 2) % 4]);
-    }
-    ++window;
-    extern void port_gcm_set_zpass_compare_mode(int enabled);
-    port_gcm_set_zpass_compare_mode(modes[(window / 2) % 4]);
 }
 
 static PortZpassReport *port_zpass_report_for_epoch(u64 epoch)

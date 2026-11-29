@@ -175,13 +175,28 @@ static unsigned port_expand_vertex(PortIndexedVertices* cache, const rsx_state* 
     return reused;
 }
 
+static u32 port_read_local_index(const u8* base, u32 index, unsigned width)
+{
+    const u8* p = base + (u64)index * width;
+    u32 value = ((u32)p[0] << 8) | p[1];
+    if (width == 4) value = (value << 16) | ((u32)p[2] << 8) | p[3];
+    return value;
+}
+
 static u32 port_expand_indexed_vertices(const rsx_state* state, u32 first, u32 count, VPSlot* out)
 {
     PortIndexedVertices cache;
     port_begin_indexed_vertices(&cache, state);
+    const u8* local = NULL;
+    if (count && port_use_local_index_base && (state->index_array_dma & 0xf) == 0) {
+        /* Only the LOCAL base is stable for the draw. Fetch live index bytes
+         * at each reference and resolve MAIN IO mappings at the point of use. */
+        local = vm_base + cellGcmResolveLocated(1, state->index_array_offset);
+    }
+    const unsigned width = ((state->index_array_dma >> 4) & 0xf) == 1 ? 2 : 4;
     u32 reused = 0;
     for (u32 k = 0; k < count; ++k) {
-        u32 index = read_guest_index(state, first + k);
+        u32 index = local ? port_read_local_index(local, first + k, width) : read_guest_index(state, first + k);
         reused += port_expand_vertex(&cache, state, index, &out[k * 16]);
     }
     return reused;
