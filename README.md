@@ -1,53 +1,24 @@
+<a name="the-project"></a>
+
 <div align="center">
 
 # Drakengard 3
 
-### Native Windows port through static recompilation
+We're porting the PlayStation 3 version of *Drakengard 3* to Windows x64 using
+static recompilation and Direct3D 12.
 
-A source-only project building toward a complete, playable PC version of **Drakengard 3**.
-
-![Source: PlayStation 3](https://img.shields.io/badge/source-PlayStation_3-003791)
-![Target: Windows x64](https://img.shields.io/badge/target-Windows_x64-0078D4)
-![Game: NPUB31251 v1.01](https://img.shields.io/badge/game-NPUB31251_v1.01-6750A4)
-![Stage: Active development](https://img.shields.io/badge/stage-active_development-D97706)
-
-[Progress](#progress) &middot; [Screenshots](#rendering-progress) &middot; [Getting started](#getting-started) &middot; [Controls](#test-controls) &middot; [Contributing](#contributing)
+[Screenshots](#screenshots) &middot; [Getting started](#getting-started) &middot; [Running the game](#running-the-game) &middot; [Controls](#controls) &middot; [Contributing](#contributing)
 
 </div>
 
-> **Build 412 reaches the opening battle in Chapter 0 on Windows x64.**
-> Zero responds to the Square attack button in the courtyard. Later chapters and a
-> full playthrough still need testing.
+<a name="progress"></a>
+<a name="rendering-progress"></a>
 
-![Zero swings her sword at a group of soldiers in the Chapter 0 courtyard, with the health bar and minimap visible](assets/screenshots/chapter-zero-combat.png)
+## Screenshots
 
-*Chapter 0 combat · 1920×1080 · In-game HUD*
+![Zero swings her sword at the soldiers surrounding her in the courtyard](assets/screenshots/chapter-zero-combat.png)
 
-## The project
-
-The goal is a complete, playable native Windows recompilation of **Drakengard 3**.
-The project translates the PS3 executable into native code and replaces platform
-services where needed, with as much native execution and as little PS3 compatibility
-machinery as possible. **Windows x64 is the target platform.**
-
-Development currently targets **NPUB31251, version 1.01**. You supply the original game
-files; this repository contains the port's source, preparation tools and checks.
-Generated game code and local research notes stay outside version control.
-
-## Progress
-
-| Area | Verified milestone | Remaining work |
-| --- | --- | --- |
-| Recompilation & runtime | PPU code and embedded SPU modules execute natively on Windows | Broader runtime and game compatibility |
-| Intro & audio | Opening movie, subtitles and audio playback | Check later movie transitions and audio synchronization |
-| Menus | Title screen, save selection, main menu and in-battle item selection | Correct menu rendering in 1080p |
-| New Game | After save selection, New Game plays the story prologue and loads the courtyard | Verify later checkpoints and chapter transitions |
-| Input | Keyboard controls and SDL2 gamepad input, including Switch Pro detection on Windows | Test more physical controllers in extended play |
-| Combat & rendering | Enemies, sword effects, the health bar and minimap render at 1920×1080 | Improve combat frame times and check materials in later scenes |
-
-The optional native audio decoder remains disabled by default.
-
-## Rendering progress
+*The courtyard fight in Chapter 0 · 1920×1080*
 
 **Opening movie · 1280×720**
 
@@ -57,40 +28,34 @@ The optional native audio decoder remains disabled by default.
 
 **Save selection · 1280×720**
 
-![All five save slots and the button prompts fit on the save selection screen](assets/screenshots/save-selection.png)
+![Five save slots over the Drakengard 3 logo](assets/screenshots/save-selection.png)
 
-At 720p all five slots and their button prompts fit on screen. At 1080p the background
-ends at 1280×720 in the upper left. Part of the logo is cut off and extra button icons appear along the bottom.
+At 1080p, the save menu cuts off part of the logo and shows extra button icons.
+Use `-VideoMode 720p` for the layout pictured here.
 
 <details>
-<summary>Combat with the F3 diagnostics overlay · 1920×1080</summary>
+<summary>Combat with the F3 overlay · 1920×1080</summary>
 
-![Zero in combat with the F3 panel showing frame time and the game and window resolutions](assets/screenshots/combat-diagnostics.png)
-
-In this capture the game rendered at 1920×1080 and the window's client area measured 1765×993.
+![The F3 panel shows frame rate, frame time and resolution during a fight](assets/screenshots/combat-diagnostics.png)
 
 </details>
 
 ## Getting started
 
-**A fresh clone alone cannot build or run the game.** Building also requires your own game files and locally generated PPU/SPU sources, which are excluded from Git.
+You'll need your own copy of the PS3 game (**NPUB31251, version 1.01**).
+The build uses the extracted game files, a decrypted main executable (ELF) and
+the PPU and SPU sources generated from your copy.
 
-Run the environment check from PowerShell in the project root:
+Open PowerShell in the project folder and check which tools are installed.
 
 ```powershell
 .\scripts\doctor.ps1
 ```
 
-Once the local tools, game tree, and generated sources are prepared:
-
-```powershell
-.\scripts\build-game.cmd
-.\scripts\check-native.ps1
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-```
-
 <details>
-<summary><strong>Tool preparation and executable intake</strong></summary>
+<summary>Set up the tools and prepare your copy of the game</summary>
+
+Download the tools and install the Python dependencies.
 
 ```powershell
 .\scripts\bootstrap.ps1
@@ -100,40 +65,56 @@ python -m venv .venv
 .\scripts\build-runtime.cmd
 .\scripts\check-toolchain.cmd
 .\scripts\check-ghidra.ps1
-.\scripts\start-ghidra.ps1
 ```
 
-Bootstrap downloads official archives, records revisions and SHA-256 hashes locally, and checks published binary digests. Portable tools do not change global PATH or Java settings.
-
-For a completed, verified game image or directory, create a fresh intake report:
+To record the metadata and SHA-256 hashes for a complete game image or folder,
+replace the example path with the path to your copy.
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\inspect_input.py "PATH_TO_COMPLETED_IMAGE_OR_DIRECTORY" --download-complete --hash-all --out reports\intake-001.json
+.\.venv\Scripts\python.exe scripts\inspect_input.py "path\to\your\game" --download-complete --hash-all --out reports\intake-001.json
 ```
 
-Intake reads metadata and hashes files. It does not extract ISO images or prove image authenticity. Recompilation needs a valid plain main ELF and the game's file tree. For your own SELF files, use RPCS3's documented extraction/decryption workflow before analyzing and lifting the executable.
-
-RPCS3 is used locally for reference runs. Firmware, accounts, licenses, and game files are not included.
+Use RPCS3 to decrypt the executable from your copy. To open Ghidra for a closer
+look at the game code, run `.\scripts\start-ghidra.ps1`.
 
 </details>
 
-## Test controls
-
-Tests run **hidden by default** and close automatically at the requested time limit. Use a fresh Run ID for each test:
+Once the game files and generated sources are in place, build the port and run its tests.
 
 ```powershell
-.\scripts\run-game.ps1 -Run keyboard-test-001 -Seconds 300 -SkipIntro -CaptureFrames -KeyboardOnly
+.\scripts\build-game.cmd
+.\scripts\check-native.ps1
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-Add `-Interactive` to open a visible window. Focus it before using the keyboard; **F12** closes an interactive test. Rendering stability is still being investigated, so hidden captures remain the default.
+## Running the game
 
-The default render resolution is **1920×1080**. Use `-VideoMode 720p` for the original resolution. The initial window fits the desktop work area. Press **F3** in the game window to hide or show the diagnostics panel. It shows guest flips per second, average frame time over the last 32 flips, total flips, the game display buffer size and the window's client size. Add `-CaptureOverlay` to include the panel in saved frames.
+This opens a game window for five minutes.
 
-The original frame limit is **30 FPS**. Use `-FrameLimit 60` to test the higher engine limit. Actual performance depends on the scene. Both video settings apply to the current run.
+```powershell
+$sessionName = Get-Date -Format 'yyyyMMdd-HHmmss'
+$env:PORT_AUDIO_DECODER_NATIVE = '0'
+.\scripts\run-game.ps1 -Run $sessionName -Seconds 300 -Interactive
+```
+
+The game defaults to **1920×1080** and the original **30 FPS** cap. Pass
+`-FrameLimit 60` to raise the cap for a session. **F3** shows or hides frame rate,
+frame time and resolution. **F12** closes the game while its window has focus.
+
+For a background run, omit `-Interactive`. Add `-CaptureFrames` to save screenshots
+or `-CaptureOverlay` to save them with the F3 panel.
+
+<a name="test-controls"></a>
+
+## Controls
+
+Click the game window to use the keyboard. Add `-KeyboardOnly` to ignore a connected
+controller. The gamepad layout puts Cross (confirm) on the bottom face button
+and Circle (back) on the right.
 
 | Keyboard | Game action |
 | --- | --- |
-| Enter / Esc | Start; request a cutscene skip |
+| Enter / Esc | Start / skip cutscene |
 | Space / Z | Cross / confirm |
 | Backspace / X | Circle / back |
 | Arrow keys | D-pad and left stick |
@@ -142,43 +123,33 @@ The original frame limit is **30 FPS**. Use `-FrameLimit 60` to test the higher 
 | 1 / 2 | L2 / R2 |
 | Tab | Select |
 
-`-KeyboardOnly` selects keyboard input even when a controller is connected. On a gamepad, the bottom face button maps to Cross (confirm) and the right face button maps to Circle (back).
-
-`-SkipIntro` (alias `-SkipMovies`) requests skips through ordinary Start presses while full-screen YUV movies are detected. It releases Start between presses and stops when movie frames stop arriving. The game decides whether a scene is skippable; menus receive no automatic confirmation presses. Engine-rendered scenes require manual input.
+With `-SkipMovies` (or `-SkipIntro`), the launcher presses Start during full-screen movies.
 
 ## Project layout
 
 | Directory | Purpose |
 | --- | --- |
-| `port/` | Windows runtime, platform compatibility, rendering integration, and native checks |
-| `scripts/` | Preparation, build, analysis, and bounded test runners |
-| `tests/` | Portable tooling tests |
-| `assets/` | Public screenshots |
-| `third_party/` | External source snapshots and their licenses |
-
-Local `input/`, `work/`, `tools/`, `build/`, `reports/`, and research notes stay outside version control. Game images, DLC, licenses, keys, memory dumps, and generated game code must remain local.
+| `port/` | Windows runtime and Direct3D 12 renderer. See the [architecture notes](port/ARCHITECTURE.md). |
+| `scripts/` | Tools for preparing the game files, building the port and running the game |
+| `tests/` | Python tests and native test fixtures |
+| `assets/screenshots/` | The screenshots shown above |
+| `third_party/` | External code and its licenses |
 
 ## Contributing
 
-Focused work on native execution, rendering, platform services, input and regression
-checks is welcome. For runtime reports, include the commit, game revision, reproduction
-steps, first failure and relevant performance measurements. Distinguish intro, menu,
-loading and gameplay results.
+If you hit a bug, tell us which commit and game version you're using, where it
+happened and how to reproduce it. For slowdowns, include the scene, resolution
+and frame rate.
 
-Changes should implement the real operation and demonstrate its failure cases.
-Unsupported behavior must remain visible rather than being reported as successful
-completion. Keep game files, generated game code, saves, memory dumps and raw captures
-out of issues and patches.
+<a name="source-only-distribution"></a>
 
-## Source-only distribution
+## Game files and licenses
 
-This repository distributes project source, tooling, tests and selected screenshots.
-It includes **no game files, original executables, game licenses, keys or generated game
-code**. Supply your own local inputs and keep them in ignored directories.
+This repository contains the source code and tools for the port. Keep game files,
+firmware, keys, saves, generated game code and raw captures in your local checkout.
 
-External source components retain their respective licenses. See the notices alongside
-them, including [the ps3recomp runtime notice](port/LICENSE.ps3recomp.txt).
+Third-party code keeps its original licenses. [ps3recomp runtime notice](port/LICENSE.ps3recomp.txt) · [SDL2 license](port/LICENSE.SDL2.txt)
 
 [GitHub repository](https://github.com/k1gs/Drakengard3Recompile) &middot; [Original GitLab repository](https://gitlab.thebakerc.at/k1gs/drakengard-recompile)
 
-*Independent, unofficial project. Not affiliated with the game's rights holders.*
+*An independent, unofficial fan project.*
