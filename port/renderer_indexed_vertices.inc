@@ -32,6 +32,8 @@ typedef struct {
     u32 valid;
     PortDecodedVertex entries[PORT_VERTEX_CACHE_SLOTS];
     u32 uploaded_index[PORT_VERTEX_CACHE_SLOTS];
+    const PortVertexInputs* inputs;
+    unsigned stride_slots;
 } PortIndexedVertices;
 
 static u32 port_vertex_input_bytes(u32 type, u32 components)
@@ -124,14 +126,18 @@ static PortVertexDecoder port_vertex_decoder(u32 type, u32 components)
     return NULL;
 }
 
-static void port_begin_indexed_vertices(PortIndexedVertices* cache, const rsx_state* state)
+static void port_setup_indexed_vertices(PortIndexedVertices* cache, const rsx_state* state,
+                                        const PortVertexInputs* inputs)
 {
+    const u16 needed = port_vertex_attribute_mask(inputs);
     unsigned field_count = 0;
+    cache->inputs = inputs;
+    cache->stride_slots = 16;
     cache->span_count = 0;
     cache->valid = 0;
     for (unsigned i = 0; i < 16; ++i) {
         const rsx_vertex_attrib* attr = &state->vertex_attribs[i];
-        if (!attr->enabled) continue;
+        if (!attr->enabled || !(needed & (1u << i))) continue;
         /* Attribute register order need not match the layout in memory. */
         u32 order = port_vertex_layout_offset(attr);
         unsigned pos = field_count++;
@@ -183,6 +189,11 @@ static void port_begin_indexed_vertices(PortIndexedVertices* cache, const rsx_st
         cache->fields[i].snapshot_offset = snapshot_offset;
         snapshot_offset += cache->fields[i].bytes;
     }
+}
+
+static void port_begin_indexed_vertices(PortIndexedVertices* cache, const rsx_state* state)
+{
+    port_setup_indexed_vertices(cache, state, NULL);
 }
 
 static void port_decode_vertex_field(const rsx_state* state, const PortVertexField* field,
@@ -265,7 +276,7 @@ static void port_index_vertex(PortIndexedVertices* cache, const rsx_state* state
         /* A changed guest value needs its own immutable GPU vertex. Previous
          * indices may still refer to the old contents of this cache slot. */
         const PortDecodedVertex* entry = &cache->entries[slot];
-        memcpy(vertices + *written * 16, entry->decoded, sizeof(entry->decoded));
+        port_store_vertex_inputs(vertices + *written * cache->stride_slots, entry->decoded, cache->inputs);
         cache->uploaded_index[slot] = base_vertex + *written;
         ++*written;
     }
@@ -305,16 +316,23 @@ static u32 port_expand_indexed_vertices(const rsx_state* state, u32 first, u32 c
 }
 
 static u32 port_index_vertices(const rsx_state* state, u32 first, u32 count,
-                               VPSlot* vertices, u32* indices, u32 base_vertex)
+                               VPSlot* vertices, u32* indices, u32 base_vertex,
+                               const PortVertexInputs* inputs, unsigned stride_slots)
 {
     PortIndexedVertices cache;
-    port_begin_indexed_vertices(&cache, state);
+    port_setup_indexed_vertices(&cache, state, inputs);
+    cache.stride_slots = stride_slots;
     const u8* local = port_local_index_base(state, count);
     const unsigned width = ((state->index_array_dma >> 4) & 0xf) == 1 ? 2 : 4;
+    /* Each RSX index packet carries up to 256 references. Keep its small R32
+     * stores together rather than alternating two write-combined streams. */
+    u32 packet_indices[256];
+    u32* destination = inputs && count <= 256 ? packet_indices : indices;
     u32 written = 0;
     for (u32 k = 0; k < count; ++k) {
         u32 index = local ? port_read_local_index(local, first + k, width) : read_guest_index(state, first + k);
-        port_index_vertex(&cache, state, index, vertices, base_vertex, &written, &indices[k]);
+        port_index_vertex(&cache, state, index, vertices, base_vertex, &written, &destination[k]);
     }
+    if (destination == packet_indices) memcpy(indices, packet_indices, count * sizeof(*indices));
     return written;
 }

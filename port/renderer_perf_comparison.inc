@@ -8,7 +8,12 @@ typedef struct {
 static int port_use_local_index_base = 1;
 static int port_fast_vertex_expansion = 1;
 static int port_use_index_upload = 1;
+static int port_use_vertex_attributes = 1;
 static u32 port_verify_index_references;
+static u32 port_verify_attribute_references;
+/* The verifier is bounded to the PERF period in which its trigger is armed. */
+static void port_finish_vertex_attribute_verification(void);
+static void port_begin_vertex_attribute_verification(void);
 static struct {
     u64 expanded;
     u64 indices;
@@ -31,14 +36,26 @@ static int port_next_compare_mode(PortPerfComparison* comparison, const char* la
     return modes[(comparison->window / 2) % 4];
 }
 
+static void port_arm_upload_verification(const char** trigger, u32* remaining)
+{
+    if (!*trigger) return;
+    FILE* request = fopen(*trigger, "rb");
+    if (!request) return;
+    fclose(request);
+    *remaining = 65536;
+    *trigger = NULL;
+}
+
 static void port_update_perf_comparisons(void)
 {
     extern void port_gcm_set_zpass_compare_mode(int enabled);
     static PortPerfComparison zpass = {NULL, -1}, indices = {NULL, -1}, expansion = {NULL, -1};
     static PortPerfComparison queue = {NULL, -1};
     static PortPerfComparison upload = {NULL, -1};
-    static const char* verify_trigger;
+    static PortPerfComparison attributes = {NULL, -1};
+    static const char *verify_trigger, *attribute_verify_trigger;
     static int initialized;
+    port_finish_vertex_attribute_verification();
     if (!initialized) {
         zpass.trigger = getenv("PORT_ZPASS_COMPARE_TRIGGER");
         indices.trigger = getenv("PORT_VERTEX_COMPARE_TRIGGER");
@@ -46,6 +63,8 @@ static void port_update_perf_comparisons(void)
         queue.trigger = getenv("PORT_QUEUE_FENCE_COMPARE_TRIGGER");
         upload.trigger = getenv("PORT_INDEX_UPLOAD_COMPARE_TRIGGER");
         verify_trigger = getenv("PORT_INDEX_UPLOAD_VERIFY_TRIGGER");
+        attributes.trigger = getenv("PORT_VERTEX_ATTRIBUTES_COMPARE_TRIGGER");
+        attribute_verify_trigger = getenv("PORT_VERTEX_ATTRIBUTES_VERIFY_TRIGGER");
         initialized = 1;
     }
     int reports_mode = port_next_compare_mode(&zpass, "ZPASS-compare");
@@ -66,14 +85,18 @@ static void port_update_perf_comparisons(void)
         fprintf(stderr, "[index-upload-mixed] identity=%llu\n", (unsigned long long)port_mixed_identity_indices);
         port_mixed_identity_indices = 0;
     }
-    if (verify_trigger) {
-        FILE* request = fopen(verify_trigger, "rb");
+    port_emit_vertex_input_usage();
+    port_arm_upload_verification(&verify_trigger, &port_verify_index_references);
+    if (attribute_verify_trigger) {
+        FILE* request = fopen(attribute_verify_trigger, "rb");
         if (request) {
             fclose(request);
-            port_verify_index_references = 65536;
-            verify_trigger = NULL;
+            attribute_verify_trigger = NULL;
+            port_begin_vertex_attribute_verification();
         }
     }
     int upload_mode = port_next_compare_mode(&upload, "index-upload-compare");
     if (upload_mode >= 0) port_use_index_upload = upload_mode;
+    int attribute_mode = port_next_compare_mode(&attributes, "vertex-attributes-compare");
+    if (attribute_mode >= 0) port_use_vertex_attributes = attribute_mode;
 }

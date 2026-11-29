@@ -2,40 +2,107 @@
  * parity change. The first packet split falls inside a triangle, the second after it. */
 enum { GEOMETRY_SIZE = 16, GEOMETRY_REFERENCES = 12 };
 
-static void port_geometry_fixture_upload(u32 vertex, unsigned point)
+static int port_geometry_check_reflection(ID3DBlob* shader, PortVertexInputs* output)
+{
+    const PortVertexInputs inputs = port_reflect_vertex_inputs(shader);
+    *output = inputs;
+    const u16 expected = (u16)((1u << 0) | (1u << 7) | (1u << 13));
+    const int ok = inputs.known && inputs.attributes == expected &&
+                   inputs.lanes[0] == 0xf && inputs.lanes[7] == 0xf &&
+                   inputs.lanes[13] == 0xf && inputs.lanes[5] == 0;
+    fprintf(stderr, "[compat-check] indexed GPU VS ATTR mask=0x%04x lanes={0:%x,7:%x,13:%x} unused5:%x known=%d %s\n",
+            inputs.attributes, inputs.lanes[0], inputs.lanes[7], inputs.lanes[13], inputs.lanes[5], inputs.known,
+            ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static int port_geometry_check_partial_store(ID3DBlob* shader, const PortVertexInputs* draw)
+{
+    const PortVertexInputs inputs = port_reflect_vertex_inputs(shader);
+    VPSlot src[16], dst[16], before[16];
+    for (unsigned i = 0; i < 16; ++i)
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            src[i].v[lane] = 2000.0f + (float)(i * 4 + lane);
+            dst[i].v[lane] = -2000.0f - (float)(i * 4 + lane);
+        }
+    memcpy(before, dst, sizeof(before));
+    port_store_vertex_inputs(dst, src, &inputs);
+    int ok = inputs.known && inputs.attributes == ((1u << 0) | (1u << 11)) &&
+             inputs.lanes[0] == 0xf && inputs.lanes[11] == 1 && inputs.lanes[5] == 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        const VPSlot* expected = (i == 0 || i == 11) ? &src[i] : &before[i];
+        if (memcmp(&dst[i], expected, sizeof(*expected))) ok = 0;
+    }
+    PortVertexInputs both = port_union_vertex_inputs(draw, &inputs);
+    ok = ok && both.known && both.attributes == 0x2881 && both.lanes[11] == 1;
+    fprintf(stderr, "[compat-check] partial input and fallback union slots=%04X lanes=%u %s\n",
+            both.attributes, both.lane_count, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static int port_geometry_fixture_upload(u32 base, u32 vertex, unsigned point, unsigned stride_slots, int compact,
+                                        const PortVertexInputs* inputs)
 {
     static const float positions[][4] = {
         {-0.75f,-0.75f,0.75f,1}, {-0.75f,0.75f,0.75f,1}, {0.75f,0.75f,0.75f,1}, {0.75f,-0.75f,0.75f,1},
         {-0.50f,-0.50f,0.25f,1}, {0,0.50f,0.25f,1}, {0.50f,-0.50f,0.25f,1}
     };
-    VPSlot* mapped = (VPSlot*)s_d3d.vp_vb_mapped + ((size_t)s_d3d.vp_parity * MAX_VERTICES + vertex) * 16;
-    memcpy(mapped[0].v, positions[point], sizeof(mapped[0]));
-    mapped[1] = (VPSlot){{point < 4, point >= 4, 0, 1}};
+    VPSlot src[16], dst[16];
+    for (unsigned i = 0; i < 16; ++i)
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            src[i].v[lane] = 1000.0f + (float)(i * 4 + lane);
+            dst[i].v[lane] = -1000.0f - (float)(i * 4 + lane);
+        }
+    memcpy(src[0].v, positions[point], sizeof(src[0]));
+    src[7] = (VPSlot){{point < 4, point >= 4, 0, 1}};
+    src[13] = (VPSlot){{0.125f, 0.25f, 0.375f, 0.5f}};
+    VPSlot* mapped = port_packet_vertices(base, vertex, stride_slots);
+    if (compact) {
+        /* Reserve only the compact physical stride; ATTR13 is the last live
+         * slot for this VS and therefore still fits at byte offset 208. */
+        memcpy(mapped, dst, stride_slots * sizeof(VPSlot));
+        port_store_vertex_inputs(mapped, src, inputs);
+        return memcmp(mapped[0].v, src[0].v, sizeof(mapped[0])) == 0 &&
+               memcmp(mapped[7].v, src[7].v, sizeof(mapped[7])) == 0 &&
+               memcmp(mapped[13].v, src[13].v, sizeof(mapped[13])) == 0 &&
+               memcmp(mapped[5].v, dst[5].v, sizeof(mapped[5])) == 0;
+    }
+    memcpy(mapped, src, sizeof(src));
+    return memcmp(mapped, src, sizeof(src)) == 0;
 }
 
-static void port_geometry_fixture_record(D3D12DrawRecord* draw, u32 base, int indexed)
+static int port_geometry_fixture_record(D3D12DrawRecord* draw, u32 base, int indexed,
+                                        unsigned stride_slots, int compact,
+                                        const PortVertexInputs* inputs)
 {
     const unsigned order[GEOMETRY_REFERENCES] = {0,1,2,0,2,3,4,5,6,0,1,2};
+    int ok = 1;
     if (!indexed) {
-        for (unsigned i = 0; i < GEOMETRY_REFERENCES; ++i) port_geometry_fixture_upload(base+i, order[i]);
+        for (unsigned i = 0; i < GEOMETRY_REFERENCES; ++i)
+            ok &= port_geometry_fixture_upload(base, base+i, order[i], stride_slots, compact, inputs);
         port_record_geometry(draw, base * PORT_VP_VERTEX_BYTES, GEOMETRY_REFERENCES, 0);
-        return;
+        return ok;
     }
-    for (unsigned i = 0; i < 2; ++i) port_geometry_fixture_upload(base+i, order[i]);
+    for (unsigned i = 0; i < 2; ++i)
+        ok &= port_geometry_fixture_upload(base, base+i, order[i], stride_slots, compact, inputs);
     port_record_geometry(draw, base * PORT_VP_VERTEX_BYTES, 2, 0);
     /* Middle packet [2,0,2,3] needs three snapshots. Its first reference
      * completes a triangle started in the preceding linear packet. */
-    port_geometry_fixture_upload(base+2, 2);
-    port_geometry_fixture_upload(base+3, 0);
-    port_geometry_fixture_upload(base+4, 3);
+    ok &= port_geometry_fixture_upload(base, base+2, 2, stride_slots, compact, inputs);
+    ok &= port_geometry_fixture_upload(base, base+3, 0, stride_slots, compact, inputs);
+    ok &= port_geometry_fixture_upload(base, base+4, 3, stride_slots, compact, inputs);
     const u32 middle[] = {base+2, base+3, base+2, base+4};
     memcpy(port_vp_indices(s_d3d.vp_parity) + base + 2, middle, sizeof(middle));
     port_append_geometry(draw, 4, 1);
-    for (unsigned i = 6; i < GEOMETRY_REFERENCES; ++i) port_geometry_fixture_upload(base+i, order[i]);
+    for (unsigned i = 6; i < GEOMETRY_REFERENCES; ++i)
+        ok &= port_geometry_fixture_upload(base, base+i, order[i], stride_slots, compact, inputs);
     port_append_geometry(draw, 6, 0);
+    return ok;
 }
 
-static ID3D12PipelineState* port_geometry_fixture_pipeline(ID3D12RootSignature** root)
+static ID3D12PipelineState* port_geometry_fixture_pipeline(ID3D12RootSignature** root,
+                                                           PortVertexInputs* geometry_inputs,
+                                                           int* reflection_ok)
 {
     ID3D12Device* device = s_d3d.device;
     D3D12_ROOT_SIGNATURE_DESC signature = {0};
@@ -48,20 +115,44 @@ static ID3D12PipelineState* port_geometry_fixture_pipeline(ID3D12RootSignature**
 
     const char program[] =
         "struct V { float4 p:SV_Position; float4 c:COLOR; };"
-        "V vs(float4 p:POSITION,float4 c:COLOR){ V o; o.p=p; o.c=c; return o; }"
+        "V vs(float4 p:ATTR0,float4 c:ATTR7,float4 control:ATTR13){ V o;"
+        /* All four control lanes are live, but this fixture's chosen values
+         * sum to zero so the established depth assertions remain unchanged. */
+        "o.p=p; o.p.z += control.w>0 ? dot(control.xyz,float3(1,-2,1)) : 0.125;"
+        "o.c=c; return o; }"
         "float4 ps(V v):SV_Target { return v.c; }";
     ID3DBlob *vs = NULL, *ps = NULL;
     port_rt_require(D3DCompile(program,sizeof(program)-1,NULL,NULL,NULL,"vs","vs_5_0",0,0,&vs,NULL));
     port_rt_require(D3DCompile(program,sizeof(program)-1,NULL,NULL,NULL,"ps","ps_5_0",0,0,&ps,NULL));
-    const D3D12_INPUT_ELEMENT_DESC inputs[] = {
-        {"POSITION",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,0,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
-        {"COLOR",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,16,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0}
-    };
+    *reflection_ok = port_geometry_check_reflection(vs, geometry_inputs);
+    {
+        const char partial_program[] =
+            "struct V { float4 p:SV_Position; };"
+            "V vs(float4 p:ATTR0,float4 unused:ATTR5,float4 partial:ATTR11){ V o;"
+            "o.p=float4(p.x,p.y,p.z+partial.x*0.000001,p.w); return o; }";
+        ID3DBlob* partial = NULL;
+        port_rt_require(D3DCompile(partial_program,sizeof(partial_program)-1,NULL,NULL,NULL,
+                                   "vs","vs_5_0",0,0,&partial,NULL));
+        *reflection_ok &= port_geometry_check_partial_store(partial, geometry_inputs);
+        partial->lpVtbl->Release(partial);
+        const char other_semantic[] = "float4 vs(float4 p:POSITION):SV_Position { return p; }";
+        ID3DBlob* other = NULL;
+        port_rt_require(D3DCompile(other_semantic, sizeof(other_semantic)-1, NULL, NULL, NULL,
+                                   "vs", "vs_5_0", 0, 0, &other, NULL));
+        PortVertexInputs unknown = port_reflect_vertex_inputs(other);
+        PortVertexInputs fallback = port_union_vertex_inputs(geometry_inputs, &unknown);
+        *reflection_ok &= !unknown.known && port_vertex_attribute_mask(&fallback) == UINT16_MAX;
+        other->lpVtbl->Release(other);
+    }
+    D3D12_INPUT_ELEMENT_DESC inputs[16];
+    for (unsigned attr = 0; attr < 16; ++attr)
+        inputs[attr] = (D3D12_INPUT_ELEMENT_DESC){"ATTR", attr, DXGI_FORMAT_R32G32B32A32_FLOAT, 0,
+            port_vertex_element_offset(geometry_inputs, attr), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {0};
     desc.pRootSignature = *root;
     desc.VS = (D3D12_SHADER_BYTECODE){vs->lpVtbl->GetBufferPointer(vs), vs->lpVtbl->GetBufferSize(vs)};
     desc.PS = (D3D12_SHADER_BYTECODE){ps->lpVtbl->GetBufferPointer(ps), ps->lpVtbl->GetBufferSize(ps)};
-    desc.InputLayout = (D3D12_INPUT_LAYOUT_DESC){inputs, 2};
+    desc.InputLayout = (D3D12_INPUT_LAYOUT_DESC){inputs, sizeof(inputs) / sizeof(inputs[0])};
     desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     desc.SampleMask = UINT_MAX;
     desc.SampleDesc.Count = 1;
@@ -138,8 +229,23 @@ static void port_geometry_copy(PortGeometryTarget* target, unsigned mode, ID3D12
 int port_check_indexed_geometry_gpu(void)
 {
     if (s_d3d.device) return 2;
+    ID3D12Debug* debug = NULL;
+    int debug_enabled = SUCCEEDED(D3D12GetDebugInterface(&IID_ID3D12Debug, (void**)&debug));
+    if (debug_enabled) {
+        debug->lpVtbl->EnableDebugLayer(debug);
+        debug->lpVtbl->Release(debug);
+    }
     port_rt_require(D3D12CreateDevice(NULL,D3D_FEATURE_LEVEL_11_0,&IID_ID3D12Device,(void**)&s_d3d.device));
     ID3D12Device* device = s_d3d.device;
+    ID3D12InfoQueue* info = NULL;
+    if (debug_enabled) {
+        port_rt_require(device->lpVtbl->QueryInterface(device, &IID_ID3D12InfoQueue, (void**)&info));
+        D3D12_MESSAGE_SEVERITY severities[] = {D3D12_MESSAGE_SEVERITY_CORRUPTION, D3D12_MESSAGE_SEVERITY_ERROR};
+        D3D12_INFO_QUEUE_FILTER filter = {0};
+        filter.AllowList.NumSeverities = 2;
+        filter.AllowList.pSeverityList = severities;
+        port_rt_require(info->lpVtbl->PushStorageFilter(info, &filter));
+    }
     D3D12_COMMAND_QUEUE_DESC queue = {0};
     queue.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     port_rt_require(device->lpVtbl->CreateCommandQueue(device,&queue,&IID_ID3D12CommandQueue,(void**)&s_d3d.cmd_queue));
@@ -153,7 +259,9 @@ int port_check_indexed_geometry_gpu(void)
 
     ID3D12GraphicsCommandList* list = s_d3d.cmd_list;
     ID3D12RootSignature* root = NULL;
-    ID3D12PipelineState* pipeline = port_geometry_fixture_pipeline(&root);
+    PortVertexInputs geometry_inputs = {0};
+    int fixture_ok = 1;
+    ID3D12PipelineState* pipeline = port_geometry_fixture_pipeline(&root, &geometry_inputs, &fixture_ok);
     list->lpVtbl->SetGraphicsRootSignature(list,root);
     list->lpVtbl->SetPipelineState(list,pipeline);
     list->lpVtbl->IASetPrimitiveTopology(list,D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -174,13 +282,23 @@ int port_check_indexed_geometry_gpu(void)
     for (unsigned mode = 0; mode < 2; ++mode) {
         s_d3d.vp_parity = mode;
         const u32 base = 65539;
+        const unsigned stride_slots = mode ? port_vertex_stride_slots(&geometry_inputs) : 16;
         D3D12DrawRecord draw = {0};
-        port_geometry_fixture_record(&draw,base,mode);
-        D3D12_VERTEX_BUFFER_VIEW vb;
-        vb.BufferLocation = s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb)
-                          + (u64)mode * MAX_VERTICES * PORT_VP_VERTEX_BYTES;
-        vb.SizeInBytes = MAX_VERTICES * PORT_VP_VERTEX_BYTES;
-        vb.StrideInBytes = PORT_VP_VERTEX_BYTES;
+        fixture_ok &= stride_slots == (mode ? 14u : 16u);
+        fixture_ok &= port_vertex_element_offset(&geometry_inputs, 0) == 0 &&
+                      port_vertex_element_offset(&geometry_inputs, 7) == 7 * 16 &&
+                      port_vertex_element_offset(&geometry_inputs, 13) == 13 * 16;
+        fixture_ok &= port_geometry_fixture_record(&draw, base, mode, stride_slots,
+                                                   mode != 0, &geometry_inputs);
+        draw.stride_slots = stride_slots;
+        /* The logical draw remains at base*256; only the bound view translates
+         * that reserved address to the compact physical stream. */
+        D3D12_VERTEX_BUFFER_VIEW full;
+        full.BufferLocation = s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb)
+                            + (u64)mode * MAX_VERTICES * PORT_VP_VERTEX_BYTES;
+        full.SizeInBytes = MAX_VERTICES * PORT_VP_VERTEX_BYTES;
+        full.StrideInBytes = PORT_VP_VERTEX_BYTES;
+        D3D12_VERTEX_BUFFER_VIEW vb = port_draw_vertex_view(&full, &draw);
         list->lpVtbl->IASetVertexBuffers(list,0,1,&vb);
         if (mode) port_bind_vp_indices(list);
         list->lpVtbl->OMSetRenderTargets(list,1,&color.handle,FALSE,&depth.handle);
@@ -195,6 +313,12 @@ int port_check_indexed_geometry_gpu(void)
     port_execute_render_list(lists);
     wait_for_gpu();
 
+    if (info) {
+        UINT64 errors = info->lpVtbl->GetNumStoredMessages(info);
+        fprintf(stderr, "[compat-check] indexed GPU validation errors=%llu\n", (unsigned long long)errors);
+        fixture_ok &= errors == 0;
+        info->lpVtbl->Release(info);
+    }
     const u8* bytes = NULL;
     D3D12_RANGE range = {0,(SIZE_T)size};
     port_rt_require(readback->lpVtbl->Map(readback,0,&range,(void**)&bytes));
@@ -214,9 +338,10 @@ int port_check_indexed_geometry_gpu(void)
         }
     }
     readback->lpVtbl->Unmap(readback,0,&no_reads);
-    int ok = !mismatches && foreground && far_surface && background;
-    fprintf(stderr,"[compat-check] indexed GPU color/depth pixels=%u mismatches=%u near=%u far=%u background=%u %s\n",
-            GEOMETRY_SIZE*GEOMETRY_SIZE,mismatches,foreground,far_surface,background,ok ? "PASS" : "FAIL");
+    int ok = fixture_ok && !mismatches && foreground && far_surface && background;
+    fprintf(stderr,"[compat-check] indexed GPU color/depth pixels=%u mismatches=%u near=%u far=%u background=%u fixture=%d %s\n",
+            GEOMETRY_SIZE*GEOMETRY_SIZE,mismatches,foreground,far_surface,background,
+            fixture_ok,ok ? "PASS" : "FAIL");
     readback->lpVtbl->Release(readback);
     color.heap->lpVtbl->Release(color.heap);
     depth.heap->lpVtbl->Release(depth.heap);

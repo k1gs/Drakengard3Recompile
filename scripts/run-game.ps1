@@ -1,8 +1,9 @@
 [CmdletBinding()]
-param([ValidateRange(5,500)][int]$Seconds=30, [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Run='001', [switch]$CaptureFrames, [switch]$CaptureRsx, [switch]$Interactive, [switch]$KeyboardOnly, [Alias('SkipIntro')][switch]$SkipMovies, [ValidateRange(1,600)][int]$CaptureCount=12, [ValidateRange(1,3600)][int]$CaptureEvery=120, [switch]$PixCapture, [string]$Hdd0Root)
+param([ValidateRange(5,500)][int]$Seconds=30, [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Run='001', [switch]$CaptureFrames, [switch]$CaptureRsx, [switch]$Interactive, [switch]$KeyboardOnly, [Alias('SkipIntro')][switch]$SkipMovies, [ValidateRange(1,600)][int]$CaptureCount=12, [ValidateRange(1,3600)][int]$CaptureEvery=120, [switch]$PixCapture, [string]$Hdd0Root,
+      [string]$GameExecutable = (Join-Path $PSScriptRoot '../build/game/DrakengardRecompile.exe'))
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$exe = Join-Path $root 'build/game/DrakengardRecompile.exe'
+$exe = (Get-Item -LiteralPath $GameExecutable).FullName
 if (!$Hdd0Root) { $Hdd0Root = Join-Path $root 'work/native-state/dev_hdd0' }
 $elf = Join-Path $root 'work/extracted/PS3_GAME/USRDIR/EBOOT.elf'
 $prefix = Join-Path $root "reports/game-run-$Run"
@@ -66,6 +67,7 @@ $diagnosticNames = @(
     'PORT_ZPASS_BATCH', 'PORT_ZPASS_COMPARE_TRIGGER', 'PORT_VERTEX_COMPARE_TRIGGER', 'PORT_VERTEX_EXPAND_COMPARE_TRIGGER',
     'PORT_QUEUE_FENCE_COMPARE_TRIGGER',
     'PORT_INDEX_UPLOAD_COMPARE_TRIGGER', 'PORT_INDEX_UPLOAD_VERIFY_TRIGGER',
+    'PORT_VERTEX_ATTRIBUTES_COMPARE_TRIGGER', 'PORT_VERTEX_ATTRIBUTES_VERIFY_TRIGGER',
     'PORT_TEXTURE_PROFILE', 'PORT_TEXTURE_WRITE_WATCH',
     'D3D12_DBG', 'D3D12_IQ', 'RSX_CAP', 'RSX_CAP_DIR', 'CELLMARK_DUMP_SKIP', 'GCM_FIFO_KICK',
     'PS3_POLLTOP', 'PORT_CLOCK_PROFILE', 'PS3_SCBLOCK_PROF', 'PORT_HLE_PROFILE',

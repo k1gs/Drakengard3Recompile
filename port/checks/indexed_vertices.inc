@@ -32,6 +32,50 @@ static int port_check_index_stream(rsx_state* state, int short_indices)
     return reused == 4;
 }
 
+static int port_check_filtered_vertex_inputs(rsx_state* state)
+{
+    memset(state->vertex_attribs, 0, sizeof(state->vertex_attribs));
+    rsx_vertex_attrib* used = &state->vertex_attribs[7];
+    used->enabled = 1;
+    used->size = 1;
+    used->type = 7;
+    used->offset = 0x6600;
+    state->vertex_attribs[2] = *used;
+    state->vertex_attribs[2].offset = 0x6700;
+    for (unsigned i = 0; i < 4; ++i) {
+        state->vertex_data4f[7][i] = (float)(10 + i);
+        state->vertex_data4f[11][i] = (float)(20 + i);
+    }
+    u8* active = (u8*)port_vertex_source(state, 7, 3);
+    u8* unused = (u8*)port_vertex_source(state, 2, 3);
+    *active = 1;
+    *unused = 0;
+    PortVertexInputs inputs = {0};
+    inputs.lanes[7] = 15;
+    inputs.lanes[11] = 15;
+    port_finish_vertex_inputs(&inputs);
+    PortIndexedVertices cache;
+    port_setup_indexed_vertices(&cache, state, &inputs);
+    VPSlot vertices[3 * 16], expected[2][16];
+    memset(vertices, 0xa6, sizeof(vertices));
+    u32 written = 0, indices[3];
+    read_vp_vertex(state, 3, expected[0]);
+    port_index_vertex(&cache, state, 3, vertices, 40, &written, &indices[0]);
+    ++*unused;
+    port_index_vertex(&cache, state, 3, vertices, 40, &written, &indices[1]);
+    ++*active;
+    read_vp_vertex(state, 3, expected[1]);
+    port_index_vertex(&cache, state, 3, vertices, 40, &written, &indices[2]);
+    if (written != 2 || indices[0] != 40 || indices[1] != 40 || indices[2] != 41) return 0;
+    for (unsigned version = 0; version < 2; ++version) {
+        for (unsigned attr = 0; attr < 16; ++attr) {
+            const VPSlot* wanted = (attr == 7 || attr == 11) ? &expected[version][attr] : &vertices[32 + attr];
+            if (memcmp(&vertices[version * 16 + attr], wanted, sizeof(*wanted))) return 0;
+        }
+    }
+    return 1;
+}
+
 /* Keep immutable uploads alive when a changed vertex and a cache-slot collision
  * arrive in the same draw.  The two enabled attributes deliberately use
  * different context DMAs, so this also exercises mixed LOCAL/MAIN fetches. */
@@ -327,15 +371,17 @@ int port_check_indexed_vertices(void)
     int remap = port_check_vertex_remap(state);
     int wrap = port_check_local_vertex_wrap(state);
     int locations = port_check_index_locations(state);
+    int filtered = port_check_filtered_vertex_inputs(state);
     free(state);
 
     int decoders = port_check_vertex_decoders();
     int ok = short_ok && wide_ok && changed && fresh && interleaved && upload_mid_draw &&
-             remap && wrap && locations && decoders;
+             remap && wrap && locations && decoders && filtered;
     fprintf(stderr, "[compat-check] indexed vertices: BE16=%d BE32=%d in-draw write=%d "
                     "new draw=%d interleaved=%d MAIN remap=%d LOCAL wrap=%d index locations=%d guarded decode=%d %s\n",
             short_ok, wide_ok, changed, fresh, interleaved, remap, wrap, locations, decoders, ok ? "PASS" : "FAIL");
     fprintf(stderr, "[compat-check] indexed upload mid-draw: %s\n", upload_mid_draw ? "PASS" : "FAIL");
+    fprintf(stderr, "[compat-check] filtered vertices live bytes and immediate lanes: %s\n", filtered ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 
@@ -365,4 +411,87 @@ static void port_verify_uploaded_indices(const rsx_state* state, u32 first, u32 
     if (!port_verify_index_references)
         fprintf(stderr, "[index-verify] draws=%u references=%u bytes=%llu mismatches=%u\n",
                 draws, references, (unsigned long long)references * sizeof(VPSlot) * 16, mismatches);
+}
+
+typedef struct {
+    unsigned draws, references, sparse, mismatches;
+    u64 bytes, mask_union;
+    u32 width_references[17];
+    int active;
+} PortAttributeVerifyState;
+static PortAttributeVerifyState port_attribute_verify;
+
+static unsigned port_attribute_width(u16 mask)
+{
+    unsigned width = 0;
+    for (unsigned i = 0; i < 16; ++i) width += (mask >> i) & 1u;
+    return width;
+}
+
+static void port_finish_vertex_attribute_verification(void)
+{
+    if (!port_attribute_verify.active) return;
+    fprintf(stderr, "[attribute-verify] draws=%u references=%u bytes=%llu sparse=%u mismatches=%u\n",
+            port_attribute_verify.draws, port_attribute_verify.references,
+            (unsigned long long)port_attribute_verify.bytes, port_attribute_verify.sparse,
+            port_attribute_verify.mismatches);
+    for (unsigned slots = 0; slots <= 16; ++slots)
+        if (port_attribute_verify.width_references[slots])
+            fprintf(stderr, "[attribute-verify-width] slots=%u references=%u\n",
+                    slots, port_attribute_verify.width_references[slots]);
+    fprintf(stderr, "[attribute-verify-mask] attributes=%04llX\n",
+            (unsigned long long)port_attribute_verify.mask_union);
+    port_attribute_verify.active = 0;
+    port_verify_attribute_references = 0;
+}
+
+static void port_begin_vertex_attribute_verification(void)
+{
+    memset(&port_attribute_verify, 0, sizeof(port_attribute_verify));
+    port_attribute_verify.active = 1;
+    port_verify_attribute_references = 65536;
+}
+
+/* Sample at most 16 evenly spaced references per packet, capped independently
+ * for each active attribute width. The physical upload stride is authoritative. */
+static void port_verify_vertex_attributes(const rsx_state* state, u32 first, u32 count, u32 base,
+                                          const VPSlot* vertices, const u32* indices,
+                                          const PortVertexUpload* upload)
+{
+    if (!port_attribute_verify.active || !port_verify_attribute_references) return;
+    u16 mask = port_vertex_attribute_mask(upload->stored);
+    unsigned width = port_attribute_width(mask);
+    u32 sample = count < 16 ? count : 16;
+    if (sample > port_verify_attribute_references) sample = port_verify_attribute_references;
+    if (port_attribute_verify.width_references[width] >= 16384) return;
+    u32 room = 16384 - port_attribute_verify.width_references[width];
+    if (sample > room) sample = room;
+    ++port_attribute_verify.draws;
+    port_attribute_verify.mask_union |= mask;
+    for (u32 selected = 0; selected < sample; ++selected) {
+        u32 i = sample == 1 ? 0 : (u32)(((u64)selected * (count - 1)) / (sample - 1));
+        VPSlot expected[16];
+        u32 guest = read_guest_index(state, first + i);
+        read_vp_vertex(state, guest, expected);
+        u32 relative = indices[i] - base;
+        int same = relative < upload->snapshots;
+        if (same) {
+            const VPSlot* actual = vertices + (size_t)relative * upload->stride_slots;
+            for (unsigned attr = 0; attr < 16; ++attr) {
+                if (!(mask & (1u << attr))) continue;
+                port_attribute_verify.bytes += sizeof(VPSlot);
+                if (memcmp(actual + attr, expected + attr, sizeof(VPSlot))) same = 0;
+            }
+        }
+        if (!same) {
+            if (!port_attribute_verify.mismatches)
+                fprintf(stderr, "[attribute-verify] first mismatch guest=%u reference=%u mask=%04X\n", guest, i, mask);
+            ++port_attribute_verify.mismatches;
+        }
+    }
+    if (mask != UINT16_MAX) port_attribute_verify.sparse += sample;
+    port_attribute_verify.references += sample;
+    port_attribute_verify.width_references[width] += sample;
+    port_verify_attribute_references -= sample;
+    if (!port_verify_attribute_references) port_finish_vertex_attribute_verification();
 }
