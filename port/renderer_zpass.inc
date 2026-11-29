@@ -110,7 +110,7 @@ static void port_zpass_draw(const D3D12DrawRecord* draw,u32 start_vertex)
         port_zpass_query_epochs[port_zpass_queries] = draw->zpass_epoch;
         list->lpVtbl->BeginQuery(list,port_zpass_heap,D3D12_QUERY_TYPE_OCCLUSION,port_zpass_queries);
     }
-    list->lpVtbl->DrawInstanced(list,draw->vertex_count,1,start_vertex,0);
+    port_issue_geometry(list, draw, start_vertex);
     if(counted)
         list->lpVtbl->EndQuery(list,port_zpass_heap,D3D12_QUERY_TYPE_OCCLUSION,port_zpass_queries++);
 }

@@ -32,6 +32,67 @@ static int port_check_index_stream(rsx_state* state, int short_indices)
     return reused == 4;
 }
 
+/* Keep immutable uploads alive when a changed vertex and a cache-slot collision
+ * arrive in the same draw.  The two enabled attributes deliberately use
+ * different context DMAs, so this also exercises mixed LOCAL/MAIN fetches. */
+static int port_check_index_upload_mid_draw(rsx_state* state)
+{
+    const u32 main_io = 0x03400000u, main_ea = 0x28000000u;
+    if (cellGcmMapEaIoAddress(main_ea, main_io, 0x100000)) return 0;
+    memset(state->vertex_attribs, 0, sizeof(state->vertex_attribs));
+    for (unsigned attr = 0; attr < 2; ++attr) {
+        rsx_vertex_attrib* a = &state->vertex_attribs[attr];
+        a->enabled = 1;
+        a->type = 2;
+        a->size = 4;
+        a->stride = 16;
+        a->offset = attr == 0 ? 0x6000 : (0x80000000u | (main_io + 0x7000));
+    }
+    const u32 a_index = 3, b_index = 35, base = 100;
+    VPSlot uploads[6 * 16];
+    u8 guard[16 * sizeof(VPSlot)];
+    memset(uploads, 0xa6, sizeof(uploads));
+    memset(guard, 0xa6, sizeof(guard));
+    VPSlot* out = uploads + 16;
+    u32 guarded_indices[7] = {~0u,0,0,0,0,0,~0u};
+    u32* indices = guarded_indices + 1;
+    VPSlot expected[5][16];
+    PortIndexedVertices cache;
+    port_begin_indexed_vertices(&cache, state);
+    u8* local_a = vm_base + cellGcmResolveLocated(1, 0x6000 + a_index * 16);
+    u8* main_a = vm_base + main_ea + 0x7000 + a_index * 16;
+    u8* local_b = vm_base + cellGcmResolveLocated(1, 0x6000 + b_index * 16);
+    u8* main_b = vm_base + main_ea + 0x7000 + b_index * 16;
+    for (unsigned i = 0; i < 16; ++i) {
+        local_a[i] = (u8)(0x10 + i);
+        main_a[i] = (u8)(0x40 + i);
+        local_b[i] = (u8)(0x70 + i);
+        main_b[i] = (u8)(0xa0 + i);
+    }
+    u32 written = 0;
+    port_index_vertex(&cache, state, a_index, out, base, &written, &indices[0]);
+    read_vp_vertex(state, a_index, expected[0]);
+    port_index_vertex(&cache, state, a_index, out, base, &written, &indices[1]);
+    read_vp_vertex(state, a_index, expected[1]);
+    main_a[0] ^= 0x27;
+    port_index_vertex(&cache, state, a_index, out, base, &written, &indices[2]);
+    read_vp_vertex(state, a_index, expected[2]);
+    port_index_vertex(&cache, state, b_index, out, base, &written, &indices[3]);
+    read_vp_vertex(state, b_index, expected[3]);
+    port_index_vertex(&cache, state, a_index, out, base, &written, &indices[4]);
+    read_vp_vertex(state, a_index, expected[4]);
+    int ok = written == 4 && indices[0] == base && indices[1] == base &&
+             indices[2] == base + 1 && indices[3] == base + 2 &&
+             indices[4] == base + 3;
+    for (unsigned i = 0; ok && i < 5; ++i) {
+        u32 slot = indices[i] - base;
+        ok = slot < written && memcmp(&out[slot * 16], expected[i], sizeof(expected[i])) == 0;
+    }
+    return !cellGcmUnmapIoAddress(main_io) && ok &&
+           guarded_indices[0] == ~0u && guarded_indices[6] == ~0u &&
+           !memcmp(uploads, guard, sizeof(guard)) && !memcmp(uploads + 5 * 16, guard, sizeof(guard));
+}
+
 static int port_check_index_locations(rsx_state* state)
 {
     const u32 io = 0x03200000, page = 0x100000;
@@ -262,15 +323,46 @@ int port_check_indexed_vertices(void)
     read_vp_vertex(state, 3, expected);
     fresh = fresh && memcmp(expected, after, sizeof(after)) == 0;
     int interleaved = port_check_interleaved_vertices(state);
+    int upload_mid_draw = port_check_index_upload_mid_draw(state);
     int remap = port_check_vertex_remap(state);
     int wrap = port_check_local_vertex_wrap(state);
     int locations = port_check_index_locations(state);
     free(state);
 
     int decoders = port_check_vertex_decoders();
-    int ok = short_ok && wide_ok && changed && fresh && interleaved && remap && wrap && locations && decoders;
+    int ok = short_ok && wide_ok && changed && fresh && interleaved && upload_mid_draw &&
+             remap && wrap && locations && decoders;
     fprintf(stderr, "[compat-check] indexed vertices: BE16=%d BE32=%d in-draw write=%d "
                     "new draw=%d interleaved=%d MAIN remap=%d LOCAL wrap=%d index locations=%d guarded decode=%d %s\n",
             short_ok, wide_ok, changed, fresh, interleaved, remap, wrap, locations, decoders, ok ? "PASS" : "FAIL");
+    fprintf(stderr, "[compat-check] indexed upload mid-draw: %s\n", upload_mid_draw ? "PASS" : "FAIL");
     return ok ? 0 : 1;
+}
+
+/* One opt-in scene sample, taken before the performance comparison. Re-read
+ * the guest stream with the scalar fetcher and inspect the actual upload
+ * by its R32 index. Never use the reread to change a submitted vertex. */
+static void port_verify_uploaded_indices(const rsx_state* state, u32 first, u32 count,
+                                         u32 base, u32 written, const VPSlot* vertices, const u32* indices)
+{
+    static unsigned draws, references, mismatches;
+    u32 sample = count < port_verify_index_references ? count : port_verify_index_references;
+    ++draws;
+    for (u32 i = 0; i < sample; ++i) {
+        VPSlot expected[16];
+        u32 guest = read_guest_index(state, first + i);
+        read_vp_vertex(state, guest, expected);
+        u32 relative = indices[i] - base;
+        if (relative >= written || memcmp(vertices + (size_t)relative * 16, expected, sizeof(expected))) {
+            if (!mismatches)
+                fprintf(stderr, "[index-verify] first mismatch draw=%u guest=%u reference=%u index=%u base=%u\n",
+                        draws, guest, i, indices[i], base);
+            ++mismatches;
+        }
+    }
+    references += sample;
+    port_verify_index_references -= sample;
+    if (!port_verify_index_references)
+        fprintf(stderr, "[index-verify] draws=%u references=%u bytes=%llu mismatches=%u\n",
+                draws, references, (unsigned long long)references * sizeof(VPSlot) * 16, mismatches);
 }

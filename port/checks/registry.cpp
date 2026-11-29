@@ -7,6 +7,7 @@ extern "C"
     int port_check_movie_skip();
     int port_check_present_boundary();
     int port_check_queue_fence_gpu();
+    int port_check_indexed_geometry_gpu();
     int port_check_texture_readout();
     int port_check_lwcond_layout();
     int port_check_memory_table();
@@ -95,6 +96,7 @@ const Check checks[] = {
     {"--check-movie-skip", port_check_movie_skip},
     {"--check-present-boundary", port_check_present_boundary},
     {"--check-queue-fence-gpu", port_check_queue_fence_gpu},
+    {"--check-indexed-geometry-gpu", port_check_indexed_geometry_gpu},
     {"--check-texture-readout", port_check_texture_readout},
     {"--check-lwcond", port_check_lwcond_layout},
     {"--check-memory", port_check_memory_table},

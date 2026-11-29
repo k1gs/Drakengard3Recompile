@@ -10,6 +10,7 @@ from prepare_texture_cache import prepare as prepare_texture_cache
 from prepare_vertex_fetch import prepare as prepare_vertex_fetch
 from prepare_pipeline_storage import prepare as prepare_pipeline_storage, prepare_prewarm as prepare_pipeline_prewarm
 from prepare_queue_fence import prepare as prepare_queue_fence
+from prepare_index_upload import prepare as prepare_index_upload
 from prepare_depth_surfaces import prepare as prepare_depth_surfaces
 from prepare_feedback_surfaces import prepare as prepare_feedback_surfaces
 from prepare_pix_capture import prepare as prepare_pix_capture
@@ -1025,6 +1026,7 @@ static int off_rt_get(''')
     text=prepare_renderer_options(text)
     text=prepare_queue_fence(text)
     text=prepare_texture_gamma.renderer(text)
+    text=prepare_index_upload(text)
     text=resolve_local_includes(text, source, sdk)
     target=output/'rsx_d3d12_backend_compat.c'
     if not target.exists() or target.read_text(encoding='utf-8')!=text:

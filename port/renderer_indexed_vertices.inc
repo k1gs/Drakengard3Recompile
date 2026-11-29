@@ -31,6 +31,7 @@ typedef struct {
     unsigned first_individual, field_count;
     u32 valid;
     PortDecodedVertex entries[PORT_VERTEX_CACHE_SLOTS];
+    u32 uploaded_index[PORT_VERTEX_CACHE_SLOTS];
 } PortIndexedVertices;
 
 static u32 port_vertex_input_bytes(u32 type, u32 components)
@@ -196,8 +197,7 @@ static void port_decode_vertex_field(const rsx_state* state, const PortVertexFie
         port_decode_attrib(&state->vertex_attribs[attr], attr, field->components, source, out);
 }
 
-static unsigned port_expand_vertex(PortIndexedVertices* cache, const rsx_state* state,
-                                   u32 index, VPSlot out[16])
+static unsigned port_refresh_vertex(PortIndexedVertices* cache, const rsx_state* state, u32 index)
 {
     unsigned slot = index % PORT_VERTEX_CACHE_SLOTS;
     u32 bit = 1u << slot;
@@ -245,8 +245,31 @@ static unsigned port_expand_vertex(PortIndexedVertices* cache, const rsx_state* 
         reused = 0;
     }
     rsx_vtx_pos_dbg(state, entry->decoded[0].v, port_vertex_components(&state->vertex_attribs[0]));
+    return reused;
+}
+
+static unsigned port_expand_vertex(PortIndexedVertices* cache, const rsx_state* state,
+                                   u32 index, VPSlot out[16])
+{
+    unsigned reused = port_refresh_vertex(cache, state, index);
+    const PortDecodedVertex* entry = &cache->entries[index % PORT_VERTEX_CACHE_SLOTS];
     memcpy(out, entry->decoded, sizeof(entry->decoded));
     return reused;
+}
+
+static void port_index_vertex(PortIndexedVertices* cache, const rsx_state* state, u32 index,
+                              VPSlot* vertices, u32 base_vertex, u32* written, u32* output_index)
+{
+    unsigned slot = index % PORT_VERTEX_CACHE_SLOTS;
+    if (!port_refresh_vertex(cache, state, index)) {
+        /* A changed guest value needs its own immutable GPU vertex. Previous
+         * indices may still refer to the old contents of this cache slot. */
+        const PortDecodedVertex* entry = &cache->entries[slot];
+        memcpy(vertices + *written * 16, entry->decoded, sizeof(entry->decoded));
+        cache->uploaded_index[slot] = base_vertex + *written;
+        ++*written;
+    }
+    *output_index = cache->uploaded_index[slot];
 }
 
 static u32 port_read_local_index(const u8* base, u32 index, unsigned width)
@@ -257,16 +280,21 @@ static u32 port_read_local_index(const u8* base, u32 index, unsigned width)
     return value;
 }
 
+static const u8* port_local_index_base(const rsx_state* state, u32 count)
+{
+    if (count && port_use_local_index_base && (state->index_array_dma & 0xf) == 0) {
+        /* Only the LOCAL base is stable for the draw. Fetch live index bytes
+         * at each reference and resolve MAIN IO mappings at the point of use. */
+        return vm_base + cellGcmResolveLocated(1, state->index_array_offset);
+    }
+    return NULL;
+}
+
 static u32 port_expand_indexed_vertices(const rsx_state* state, u32 first, u32 count, VPSlot* out)
 {
     PortIndexedVertices cache;
     port_begin_indexed_vertices(&cache, state);
-    const u8* local = NULL;
-    if (count && port_use_local_index_base && (state->index_array_dma & 0xf) == 0) {
-        /* Only the LOCAL base is stable for the draw. Fetch live index bytes
-         * at each reference and resolve MAIN IO mappings at the point of use. */
-        local = vm_base + cellGcmResolveLocated(1, state->index_array_offset);
-    }
+    const u8* local = port_local_index_base(state, count);
     const unsigned width = ((state->index_array_dma >> 4) & 0xf) == 1 ? 2 : 4;
     u32 reused = 0;
     for (u32 k = 0; k < count; ++k) {
@@ -274,4 +302,19 @@ static u32 port_expand_indexed_vertices(const rsx_state* state, u32 first, u32 c
         reused += port_expand_vertex(&cache, state, index, &out[k * 16]);
     }
     return reused;
+}
+
+static u32 port_index_vertices(const rsx_state* state, u32 first, u32 count,
+                               VPSlot* vertices, u32* indices, u32 base_vertex)
+{
+    PortIndexedVertices cache;
+    port_begin_indexed_vertices(&cache, state);
+    const u8* local = port_local_index_base(state, count);
+    const unsigned width = ((state->index_array_dma >> 4) & 0xf) == 1 ? 2 : 4;
+    u32 written = 0;
+    for (u32 k = 0; k < count; ++k) {
+        u32 index = local ? port_read_local_index(local, first + k, width) : read_guest_index(state, first + k);
+        port_index_vertex(&cache, state, index, vertices, base_vertex, &written, &indices[k]);
+    }
+    return written;
 }
