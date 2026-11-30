@@ -108,24 +108,24 @@ static uint64_t spu_host_ns(void)
             hook = 'static int spu_step(spu_context* ctx)'
             # There is one caller. Inlining lets the interpreter keep its local
             # store and register state across consecutive guest instructions.
-            text = replace_once(text, hook, '''#include "runtime/spu_decode_cache.inc"
+            text = replace_once(text, hook, '''#include "runtime/spu_opcode_table.inc"
 #include "runtime/spu_registry_bitmap.h"
+#include "checks/spu_instruction_decode.inc"
 
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((always_inline))
 #endif
-static inline int spu_step(spu_context* ctx, PortDecodeCache* cache)''')
+static inline int spu_step(spu_context* ctx)''')
             lookup = '|| spu_lifted_lookup(ctx, ctx->pc)'
             text = replace_once(text, lookup,
                                 '|| (port_pc_may_be_registered(ctx->pc) && spu_lifted_lookup(ctx, ctx->pc))')
             text = replace_once(text, '    spu_ins d; spu_decode1(insn, pc, &d);',
-                                '    spu_ins d = port_decode_instruction(cache, pc, insn);')
+                                '    spu_ins d = port_decode_word(insn, pc);')
             text = replace_once(text, '    uint32_t ring[64]; int rc=0, rn=0;',
-                                '    PortDecodeCache cache;\n    port_begin_decode(&cache);\n'
+                                '    port_begin_decode();\n'
                                 '    uint32_t ring[64]; int rc=0, rn=0;')
             text = replace_once(text, 'DSTC = spu_shufb(A,B,T);',
-                                'DSTC = port_interp_shuffle(cache, A, B, T);')
-            text = replace_once(text, 'if (spu_step(ctx))', 'if (spu_step(ctx, &cache))')
+                                'DSTC = port_interp_shuffle(A, B, T);')
             # Capture the actual inputs of the observed decoder before stepping.
             # The local fixture can then compare native execution with this interpreter.
             text = replace_once(text, '    uint64_t steps = 0;', r'''    uint64_t steps = 0;
