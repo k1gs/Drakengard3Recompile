@@ -9,6 +9,9 @@ static int port_use_local_index_base = 1;
 static int port_fast_vertex_expansion = 1;
 static int port_use_index_upload = 1;
 static int port_use_vertex_attributes = 1;
+static int port_use_packet_vertices = 1;
+static int port_sample_packet_vertices;
+static int port_finish_packet_window(int clean);
 static int port_reuse_null_srvs = 1;
 static u64 port_null_srv_requests;
 static u64 port_null_srv_reused;
@@ -63,6 +66,8 @@ static void port_update_perf_comparisons(void)
     static PortPerfComparison null_srvs = {NULL, -1};
     static PortPerfComparison upload = {NULL, -1};
     static PortPerfComparison attributes = {NULL, -1};
+    static PortPerfComparison vertices = {NULL, -1};
+    static const char* sample_packets;
     static const char *verify_trigger, *attribute_verify_trigger;
     static int initialized;
     port_finish_vertex_attribute_verification();
@@ -77,6 +82,8 @@ static void port_update_perf_comparisons(void)
         upload.trigger = getenv("PORT_INDEX_UPLOAD_COMPARE_TRIGGER");
         verify_trigger = getenv("PORT_INDEX_UPLOAD_VERIFY_TRIGGER");
         attributes.trigger = getenv("PORT_VERTEX_ATTRIBUTES_COMPARE_TRIGGER");
+        vertices.trigger = getenv("PORT_VERTEX_PACKET_COMPARE_TRIGGER");
+        sample_packets = getenv("PORT_VERTEX_PACKET_PROFILE_TRIGGER");
         attribute_verify_trigger = getenv("PORT_VERTEX_ATTRIBUTES_VERIFY_TRIGGER");
         initialized = 1;
     }
@@ -125,4 +132,16 @@ static void port_update_perf_comparisons(void)
     if (upload_mode >= 0) port_use_index_upload = upload_mode;
     int attribute_mode = port_next_compare_mode(&attributes, "vertex-attributes-compare");
     if (attribute_mode >= 0) port_use_vertex_attributes = attribute_mode;
+    int clean = !port_last_window_compiled_shaders && !s_perf_pso_miss && !s_perf_fp_compiles;
+    if (port_finish_packet_window(clean)) sample_packets = NULL;
+    if (sample_packets) {
+        FILE* request = fopen(sample_packets, "rb");
+        if (request) {
+            fclose(request);
+            port_sample_packet_vertices = clean;
+            return;
+        }
+    }
+    int vertex_mode = port_next_compare_mode(&vertices, "vertex-packet-compare");
+    if (vertex_mode >= 0) port_use_packet_vertices = vertex_mode;
 }

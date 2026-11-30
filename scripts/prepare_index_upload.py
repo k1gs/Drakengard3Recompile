@@ -14,7 +14,7 @@ def prepare(text):
     replace('    u32 vb_byte_offset; /*', '''    u32 first_index, index_count;
     u32 uploaded_snapshots;
     u16 stored_attributes;
-    u8 stride_slots;
+    u8 stride_slots, last_packet_indexed;
     u32 vb_byte_offset; /*''')
     replace('    ID3DBlob* vs;\n    int uses_c03;', '''    ID3DBlob* vs;
     PortVertexInputs inputs, upload_inputs;
@@ -59,12 +59,12 @@ static int vp_lookup_vs(const rsx_state* st, int cached_only)
           u32 base = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
           out = port_packet_vertices(upload->draw_start, base, upload->stride_slots);
           u32* indices = port_vp_indices(s_d3d.vp_parity) + base;
-          u32 written = port_index_vertices(state, first, count, out, indices, base,
-                                            upload->stored, upload->stride_slots);
+          u32 written = port_index_draw_packet(state, first, count, out, indices, base,
+                                               upload->stored, upload->stride_slots, upload->continuation);
           upload->snapshots = written;
           reused = count - written;
           if (port_verify_index_references)
-              port_verify_uploaded_indices(state, first, count, base, written, out, indices);
+              port_verify_uploaded_indices(state, first, count, base, written, upload->draw_start, out, indices);
           if (port_verify_attribute_references)
               port_verify_vertex_attributes(state, first, count, base, out, indices, upload);
       } else {
@@ -155,6 +155,7 @@ static int vp_lookup_vs(const rsx_state* st, int cached_only)
     int cached_vs = -1;
     PortVertexUpload upload = {0};
     upload.draw_start = merge ? merge->first_index : rec / VP_VERT_STRIDE;
+    upload.continuation = merge && merge->last_packet_indexed;
     upload.stride_slots = 16;
     if (merge && merge->stride_slots < 16) index_upload = 1;
     if (index_upload) {

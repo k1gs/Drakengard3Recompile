@@ -33,6 +33,7 @@ typedef struct {
     PortVertexSpan spans[16];
     unsigned span_count;
     unsigned first_individual, field_count;
+    unsigned source_bytes;
     u32 valid;
     PortDecodedVertex entries[PORT_VERTEX_CACHE_SLOTS];
     u32 uploaded_index[PORT_VERTEX_CACHE_SLOTS];
@@ -212,6 +213,7 @@ static void port_setup_indexed_vertices(PortIndexedVertices* cache, const rsx_st
         cache->fields[i].snapshot_offset = snapshot_offset;
         snapshot_offset += cache->fields[i].bytes;
     }
+    cache->source_bytes = snapshot_offset;
 }
 
 static void port_begin_indexed_vertices(PortIndexedVertices* cache, const rsx_state* state)
@@ -401,6 +403,97 @@ static u32 port_index_vertices(const rsx_state* state, u32 first, u32 count,
         port_index_vertex(&cache, state, index, vertices, base_vertex, &written, &destination[k]);
     }
     if (destination == packet_indices) memcpy(indices, packet_indices, count * sizeof(*indices));
+    port_fifo_leave(previous);
+    return written;
+}
+
+/* The FIFO recorder owns one unfinished triangle list. Absolute R32 indices
+ * can address a previous packet only while both belong to the same VB view. */
+typedef struct {
+    PortIndexedVertices cache;
+    rsx_vertex_attrib attributes[16];
+    float immediate[16][4];
+    const rsx_state* state;
+    const u8* memory;
+    VPSlot* next_vertices;
+    u32 next_first, next_base, frequency_op, local_base;
+    u16 input_mask;
+    int full_debug, fast_decoder;
+} PortVertexPacketStream;
+static PortVertexPacketStream port_packet_stream;
+static struct {
+    u64 packets, continued;
+} port_packet_stats;
+
+static int port_continue_vertex_packet(const PortVertexPacketStream* stream, const rsx_state* state,
+                                       u32 first, u32 base, const VPSlot* vertices,
+                                       const PortVertexInputs* inputs, unsigned stride, u32 local_base)
+{
+    return stream->state == state && stream->memory == vm_base &&
+           stream->next_first == first && stream->next_base == base && stream->next_vertices == vertices &&
+           stream->cache.stride_slots == stride && stream->local_base == local_base &&
+           stream->full_debug == (inputs == NULL) && stream->input_mask == port_vertex_attribute_mask(inputs) &&
+           stream->fast_decoder == port_fast_vertex_expansion && stream->frequency_op == state->frequency_divider_op &&
+           !memcmp(stream->attributes, state->vertex_attribs, sizeof(stream->attributes)) &&
+           !memcmp(stream->immediate, state->vertex_data4f, sizeof(stream->immediate));
+}
+
+#include "renderer/diagnostics/vertex_packets.inc"
+
+static u32 port_index_draw_packet(const rsx_state* state, u32 first, u32 count,
+                                  VPSlot* vertices, u32* indices, u32 base,
+                                  const PortVertexInputs* inputs, unsigned stride, int continuation)
+{
+    PortVertexPacketStream* stream = &port_packet_stream;
+    ++port_packet_stats.packets;
+    if ((!port_use_packet_vertices && !port_sample_packet_vertices) || count > 256 || !count) {
+        stream->state = NULL;
+        return port_index_vertices(state, first, count, vertices, indices, base, inputs, stride);
+    }
+
+    const PortFifoPhase previous = port_fifo_enter(PORT_FIFO_VERTICES);
+    const u32 local_base = cellGcmResolveLocated(1, 0);
+    PortIndexedVertices* cache = &stream->cache;
+    const int carry = continuation && port_continue_vertex_packet(stream, state, first, base, vertices,
+                                                                  inputs, stride, local_base);
+    if (!carry) {
+        port_setup_indexed_vertices(cache, state, inputs);
+        cache->stride_slots = stride;
+        stream->state = state;
+        stream->memory = vm_base;
+        stream->local_base = local_base;
+        stream->input_mask = port_vertex_attribute_mask(inputs);
+        stream->full_debug = inputs == NULL;
+        stream->fast_decoder = port_fast_vertex_expansion;
+        stream->frequency_op = state->frequency_divider_op;
+        memcpy(stream->attributes, state->vertex_attribs, sizeof(stream->attributes));
+        memcpy(stream->immediate, state->vertex_data4f, sizeof(stream->immediate));
+    } else {
+        /* The shader cache can move in memory without changing the mask. */
+        cache->inputs = inputs;
+        ++port_packet_stats.continued;
+    }
+    stream->next_first = first + count;
+    stream->next_base = base + count;
+    stream->next_vertices = vertices + (size_t)stride * count;
+
+    u32 packet_indices[256];
+    const u8* local = port_local_index_base(state, count);
+    const unsigned width = ((state->index_array_dma >> 4) & 0xf) == 1 ? 2 : 4;
+    u32 written = 0;
+    if (port_sample_packet_vertices) {
+        written = port_probe_vertex_packet(cache, state, first, count, vertices, packet_indices, base, local, width, carry);
+    } else {
+        u32 touched = 0;
+        for (u32 k = 0; k < count; ++k) {
+            u32 index = local ? port_read_local_index(local, first + k, width) : read_guest_index(state, first + k);
+            port_index_vertex(cache, state, index, vertices, base, &written, &packet_indices[k]);
+            touched |= 1u << (index % PORT_VERTEX_CACHE_SLOTS);
+        }
+        /* Only entries observed in this packet may carry into its neighbor. */
+        cache->valid = touched;
+    }
+    memcpy(indices, packet_indices, (size_t)count * sizeof(*indices));
     port_fifo_leave(previous);
     return written;
 }

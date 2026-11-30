@@ -40,22 +40,28 @@ static int port_geometry_check_partial_store(ID3DBlob* shader, const PortVertexI
     return ok;
 }
 
-static int port_geometry_fixture_upload(u32 base, u32 vertex, unsigned point, unsigned stride_slots, int compact,
-                                        const PortVertexInputs* inputs)
+static void port_geometry_fixture_vertex(unsigned point, VPSlot src[16])
 {
     static const float positions[][4] = {
         {-0.75f,-0.75f,0.75f,1}, {-0.75f,0.75f,0.75f,1}, {0.75f,0.75f,0.75f,1}, {0.75f,-0.75f,0.75f,1},
         {-0.50f,-0.50f,0.25f,1}, {0,0.50f,0.25f,1}, {0.50f,-0.50f,0.25f,1}
     };
-    VPSlot src[16], dst[16];
     for (unsigned i = 0; i < 16; ++i)
-        for (unsigned lane = 0; lane < 4; ++lane) {
+        for (unsigned lane = 0; lane < 4; ++lane)
             src[i].v[lane] = 1000.0f + (float)(i * 4 + lane);
-            dst[i].v[lane] = -1000.0f - (float)(i * 4 + lane);
-        }
     memcpy(src[0].v, positions[point], sizeof(src[0]));
     src[7] = (VPSlot){{point < 4, point >= 4, 0, 1}};
     src[13] = (VPSlot){{0.125f, 0.25f, 0.375f, 0.5f}};
+}
+
+static int port_geometry_fixture_upload(u32 base, u32 vertex, unsigned point, unsigned stride_slots, int compact,
+                                        const PortVertexInputs* inputs)
+{
+    VPSlot src[16], dst[16];
+    port_geometry_fixture_vertex(point, src);
+    for (unsigned i = 0; i < 16; ++i)
+        for (unsigned lane = 0; lane < 4; ++lane)
+            dst[i].v[lane] = -1000.0f - (float)(i * 4 + lane);
     VPSlot* mapped = port_packet_vertices(base, vertex, stride_slots);
     if (compact) {
         /* Reserve only the compact physical stride; ATTR13 is the last live
@@ -86,17 +92,53 @@ static int port_geometry_fixture_record(D3D12DrawRecord* draw, u32 base, int ind
     for (unsigned i = 0; i < 2; ++i)
         ok &= port_geometry_fixture_upload(base, base+i, order[i], stride_slots, compact, inputs);
     port_record_geometry(draw, base * PORT_VP_VERTEX_BYTES, 2, 0);
-    /* Middle packet [2,0,2,3] needs three snapshots. Its first reference
-     * completes a triangle started in the preceding linear packet. */
-    ok &= port_geometry_fixture_upload(base, base+2, 2, stride_slots, compact, inputs);
-    ok &= port_geometry_fixture_upload(base, base+3, 0, stride_slots, compact, inputs);
-    ok &= port_geometry_fixture_upload(base, base+4, 3, stride_slots, compact, inputs);
-    const u32 middle[] = {base+2, base+3, base+2, base+4};
-    memcpy(port_vp_indices(s_d3d.vp_parity) + base + 2, middle, sizeof(middle));
-    port_append_geometry(draw, 4, 1);
-    for (unsigned i = 6; i < GEOMETRY_REFERENCES; ++i)
+    rsx_state* state = calloc(1, sizeof(*state));
+    if (!state) return 0;
+    state->index_array_offset = 0x31f00;
+    state->index_array_dma = 0x10;
+    u8* guest_indices = vm_base + cellGcmResolveLocated(1, state->index_array_offset);
+    for (unsigned i = 0; i < GEOMETRY_REFERENCES; ++i) {
+        guest_indices[i * 2] = 0;
+        guest_indices[i * 2 + 1] = (u8)order[i];
+    }
+    const unsigned live[] = {0, 7, 13};
+    for (unsigned field = 0; field < 3; ++field) {
+        rsx_vertex_attrib* attr = &state->vertex_attribs[live[field]];
+        attr->enabled = 1;
+        attr->type = 2;
+        attr->size = 4;
+        attr->stride = 48;
+        attr->offset = 0x32000 + field * 16;
+        for (unsigned point = 0; point < 7; ++point) {
+            VPSlot src[16];
+            port_geometry_fixture_vertex(point, src);
+            const u32 ea = cellGcmResolveLocated(1, attr->offset + point * attr->stride);
+            for (unsigned lane = 0; lane < 4; ++lane) {
+                u32 bits;
+                memcpy(&bits, &src[live[field]].v[lane], sizeof(bits));
+                u8* destination = vm_base + ea + 4 * lane;
+                for (unsigned byte = 0; byte < 4; ++byte)
+                    destination[byte] = (u8)(bits >> (24 - 8 * byte));
+            }
+        }
+    }
+    /* Each indexed packet writes three snapshots. The second reuses vertex 0
+     * from the first while completing the near triangle and starting the far one. */
+    u32* ia = port_vp_indices(s_d3d.vp_parity) + base;
+    for (unsigned first = 2; first <= 6; first += 4) {
+        VPSlot* vertices = port_packet_vertices(base, base + first, stride_slots);
+        u32 written = port_index_draw_packet(state, first, 4, vertices, ia + first, base + first,
+                                             inputs, stride_slots, draw->last_packet_indexed);
+        ok &= written == 3;
+        port_append_geometry(draw, 4, 1);
+    }
+    for (unsigned i = 10; i < GEOMETRY_REFERENCES; ++i)
         ok &= port_geometry_fixture_upload(base, base+i, order[i], stride_slots, compact, inputs);
-    port_append_geometry(draw, 6, 0);
+    port_append_geometry(draw, 2, 0);
+    const u8 slots[] = {0,1,2,3,2,4,6,7,8,3,10,11};
+    for (unsigned i = 0; i < GEOMETRY_REFERENCES; ++i) ok &= ia[i] == base + slots[i];
+    port_packet_stream.state = NULL;
+    free(state);
     return ok;
 }
 
@@ -260,7 +302,7 @@ int port_check_indexed_geometry_gpu(void)
     ID3D12GraphicsCommandList* list = s_d3d.cmd_list;
     ID3D12RootSignature* root = NULL;
     PortVertexInputs geometry_inputs = {0};
-    int fixture_ok = 1;
+    int fixture_ok = 0;
     ID3D12PipelineState* pipeline = port_geometry_fixture_pipeline(&root, &geometry_inputs, &fixture_ok);
     list->lpVtbl->SetGraphicsRootSignature(list,root);
     list->lpVtbl->SetPipelineState(list,pipeline);

@@ -3,6 +3,7 @@
 enum { PORT_COMPILE_VS, PORT_COMPILE_FP, PORT_COMPILE_CS, PORT_COMPILE_OTHER, PORT_COMPILE_STAGES };
 static SRWLOCK port_compile_lock = SRWLOCK_INIT;
 static unsigned port_compile_active[PORT_COMPILE_STAGES], port_compile_window[PORT_COMPILE_STAGES];
+static int port_last_window_compiled_shaders;
 
 static HRESULT port_counted_d3d_compile(const void* source, SIZE_T bytes, LPCSTR name,
                                         const D3D_SHADER_MACRO* defines, ID3DInclude* includes,
@@ -32,6 +33,8 @@ static void port_emit_shader_work(void)
     memcpy(window, port_compile_window, sizeof(window));
     memcpy(port_compile_window, port_compile_active, sizeof(port_compile_window));
     ReleaseSRWLockExclusive(&port_compile_lock);
+    port_last_window_compiled_shaders = window[PORT_COMPILE_VS] || window[PORT_COMPILE_FP] ||
+                                        window[PORT_COMPILE_CS] || window[PORT_COMPILE_OTHER];
     fprintf(stderr, "[shader-work] vs=%u fp=%u cs=%u other=%u\n",
             window[PORT_COMPILE_VS], window[PORT_COMPILE_FP], window[PORT_COMPILE_CS], window[PORT_COMPILE_OTHER]);
 }

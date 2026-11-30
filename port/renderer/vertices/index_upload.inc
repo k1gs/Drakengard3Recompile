@@ -11,6 +11,7 @@ typedef struct {
     u32 snapshots;
     u32 draw_start;
     unsigned stride_slots;
+    int continuation;
 } PortVertexUpload;
 
 static struct {
@@ -144,6 +145,7 @@ static void port_record_geometry(D3D12DrawRecord* draw, u32 byte_offset, u32 cou
     draw->uploaded_snapshots = 0;
     draw->stored_attributes = UINT16_MAX;
     draw->stride_slots = 16;
+    draw->last_packet_indexed = indexed;
     draw->vb_byte_offset = byte_offset;
     draw->vertex_count = count;
     draw->first_index = byte_offset / PORT_VP_VERTEX_BYTES;
@@ -168,6 +170,7 @@ static void port_append_geometry(D3D12DrawRecord* draw, u32 count, int indexed)
         draw->index_count = draw->vertex_count + count;
     }
     draw->vertex_count += count;
+    draw->last_packet_indexed = indexed;
 }
 
 /* Existing position-editing probes operate directly on each expanded vertex. */

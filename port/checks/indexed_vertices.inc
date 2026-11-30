@@ -350,6 +350,57 @@ static int port_check_vertex_decoders(void)
     return ok;
 }
 
+/* Compare each packet's absolute index and scalar value as guest bytes, immediate
+ * lanes and the input layout change. Earlier upload reservations stay immutable. */
+static int port_check_index_draw_packet_contract(rsx_state* state)
+{
+    enum { packets = 6, refs = 3, base = 100 };
+    const u8 order[refs] = {2, 3, 2};
+    const u32 expected_indices[packets][refs] = {
+        {100, 101, 100}, {103, 101, 103}, {106, 107, 106},
+        {109, 110, 109}, {112, 113, 112}, {115, 116, 115}
+    };
+    VPSlot vertices[packets * refs * 16], first_snapshot[refs * 16];
+    u32 indices[refs];
+    memset(vertices, 0xa6, sizeof(vertices));
+    memset(state->vertex_attribs, 0, sizeof(state->vertex_attribs));
+    rsx_vertex_attrib* attr = &state->vertex_attribs[0];
+    attr->enabled = 1;
+    attr->size = 1;
+    attr->stride = 4;
+    attr->type = 7;
+    attr->offset = 0x5200;
+    state->index_array_offset = 0x5100;
+    state->index_array_dma = 0x10;
+    u8* index_bytes = vm_base + cellGcmResolveLocated(1, state->index_array_offset);
+    for (unsigned k = 0; k < packets * refs; ++k) {
+        index_bytes[k * 2] = 0;
+        index_bytes[k * 2 + 1] = order[k % refs];
+    }
+    u8* data = vm_base + cellGcmResolveLocated(1, attr->offset);
+    memset(data, 0x35, 32);
+    data[3 * attr->stride] = 0x68;
+    for (unsigned packet = 0; packet < packets; ++packet) {
+        if (packet == 1) data[2 * attr->stride] ^= 0x55;
+        if (packet == 2) state->vertex_data4f[1][0] = 7.25f; /* Disabled attribute. */
+        if (packet == 3) state->vertex_data4f[0][2] = 8.5f;  /* Unsupplied lane. */
+        if (packet == 4) attr->size = 2;
+        const unsigned first = packet * refs;
+        const u32 written = port_index_draw_packet(state, first, refs, &vertices[first * 16], indices,
+                                                  base + first, NULL, 16, packet > 0 && packet < 5);
+        if (written != (packet == 1 ? 1u : 2u) ||
+            memcmp(indices, expected_indices[packet], sizeof(indices))) return 0;
+        for (unsigned k = 0; k < refs; ++k) {
+            VPSlot expected[16];
+            read_vp_vertex(state, order[k], expected);
+            if (memcmp(vertices + (indices[k] - base) * 16, expected, sizeof(expected))) return 0;
+        }
+        if (!packet) memcpy(first_snapshot, vertices, sizeof(first_snapshot));
+        else if (memcmp(first_snapshot, vertices, sizeof(first_snapshot))) return 0;
+    }
+    return 1;
+}
+
 int port_check_indexed_vertices(void)
 {
     rsx_state* state = (rsx_state*)calloc(1, sizeof(*state));
@@ -404,16 +455,18 @@ int port_check_indexed_vertices(void)
     int locations = port_check_index_locations(state);
     int filtered = port_check_filtered_vertex_inputs(state);
     int snapshots = port_check_snapshot_vertex_bytes();
+    int packet_contract = port_check_index_draw_packet_contract(state);
     free(state);
 
     int decoders = port_check_vertex_decoders();
     int ok = short_ok && wide_ok && changed && fresh && interleaved && upload_mid_draw &&
-             remap && wrap && locations && decoders && filtered && snapshots;
+             remap && wrap && locations && decoders && filtered && snapshots && packet_contract;
     fprintf(stderr, "[compat-check] indexed vertices: BE16=%d BE32=%d in-draw write=%d "
                     "new draw=%d interleaved=%d MAIN remap=%d LOCAL wrap=%d index locations=%d guarded decode=%d snapshot=%d %s\n",
             short_ok, wide_ok, changed, fresh, interleaved, remap, wrap, locations, decoders, snapshots, ok ? "PASS" : "FAIL");
     fprintf(stderr, "[compat-check] indexed upload mid-draw: %s\n", upload_mid_draw ? "PASS" : "FAIL");
     fprintf(stderr, "[compat-check] filtered vertices live bytes and immediate lanes: %s\n", filtered ? "PASS" : "FAIL");
+    fprintf(stderr, "[compat-check] indexed packet continuation contract: %s\n", packet_contract ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 
@@ -421,7 +474,8 @@ int port_check_indexed_vertices(void)
  * the guest stream with the scalar fetcher and inspect the actual upload
  * by its R32 index. Never use the reread to change a submitted vertex. */
 static void port_verify_uploaded_indices(const rsx_state* state, u32 first, u32 count,
-                                         u32 base, u32 written, const VPSlot* vertices, const u32* indices)
+                                         u32 base, u32 written, u32 draw_start,
+                                         const VPSlot* vertices, const u32* indices)
 {
     static unsigned draws, references, mismatches;
     u32 sample = count < port_verify_index_references ? count : port_verify_index_references;
@@ -430,8 +484,9 @@ static void port_verify_uploaded_indices(const rsx_state* state, u32 first, u32 
         VPSlot expected[16];
         u32 guest = read_guest_index(state, first + i);
         read_vp_vertex(state, guest, expected);
-        u32 relative = indices[i] - base;
-        if (relative >= written || memcmp(vertices + (size_t)relative * 16, expected, sizeof(expected))) {
+        u32 index = indices[i];
+        if (index < draw_start || index >= base + written ||
+            memcmp(vertices + ((ptrdiff_t)index - base) * 16, expected, sizeof(expected))) {
             if (!mismatches)
                 fprintf(stderr, "[index-verify] first mismatch draw=%u guest=%u reference=%u index=%u base=%u\n",
                         draws, guest, i, indices[i], base);
@@ -505,10 +560,10 @@ static void port_verify_vertex_attributes(const rsx_state* state, u32 first, u32
         VPSlot expected[16];
         u32 guest = read_guest_index(state, first + i);
         read_vp_vertex(state, guest, expected);
-        u32 relative = indices[i] - base;
-        int same = relative < upload->snapshots;
+        u32 index = indices[i];
+        int same = index >= upload->draw_start && index < base + upload->snapshots;
         if (same) {
-            const VPSlot* actual = vertices + (size_t)relative * upload->stride_slots;
+            const VPSlot* actual = vertices + ((ptrdiff_t)index - base) * upload->stride_slots;
             for (unsigned attr = 0; attr < 16; ++attr) {
                 if (!(mask & (1u << attr))) continue;
                 port_attribute_verify.bytes += sizeof(VPSlot);
