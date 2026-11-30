@@ -16,16 +16,9 @@ def prepare(sdk, output):
             # Registry entries are append-only. Ignore an empty address before
             # looking through unrelated images in the same hash bucket. Entries
             # that may have been evicted still go through the full registry.
-            text = '#include <stdatomic.h>\n' + text
+            text = '#include "runtime/spu_registry_bitmap.h"\n' + text
             hook = 'static uint32_t s_hash_head[SPU_FN_HASH_SIZE];'
-            text = replace_once(text, hook, hook + '''
-static _Atomic uint32_t port_registered_pc[0x40000 / 128];
-static int port_pc_may_be_registered(uint32_t pc)
-{
-    if ((pc & 3u) || pc >= 0x40000u) return 1;
-    return (atomic_load_explicit(&port_registered_pc[pc >> 7], memory_order_relaxed)
-            & (1u << ((pc >> 2) & 31u))) != 0;
-}''')
+            text = replace_once(text, hook, hook + '\n_Atomic uint32_t port_registered_pc[PORT_SPU_REGISTRY_WORDS];')
             hook = '    uint32_t i = s_registry_count;'
             text = replace_once(text, hook, '''    if (!(addr & 3u) && addr < 0x40000u)
         atomic_fetch_or_explicit(&port_registered_pc[addr >> 7], 1u << ((addr >> 2) & 31u), memory_order_relaxed);
@@ -113,8 +106,18 @@ static uint64_t spu_host_ns(void)
         else:
             text = '#ifdef PORT_SPU_SSE41_SHUFFLE\n#include <windows.h>\n#endif\n' + text
             hook = 'static int spu_step(spu_context* ctx)'
-            text = replace_once(text, hook, '#include "runtime/spu_decode_cache.inc"\n\n'
-                                'static int spu_step(spu_context* ctx, PortDecodeCache* cache)')
+            # There is one caller. Inlining lets the interpreter keep its local
+            # store and register state across consecutive guest instructions.
+            text = replace_once(text, hook, '''#include "runtime/spu_decode_cache.inc"
+#include "runtime/spu_registry_bitmap.h"
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline int spu_step(spu_context* ctx, PortDecodeCache* cache)''')
+            lookup = '|| spu_lifted_lookup(ctx, ctx->pc)'
+            text = replace_once(text, lookup,
+                                '|| (port_pc_may_be_registered(ctx->pc) && spu_lifted_lookup(ctx, ctx->pc))')
             text = replace_once(text, '    spu_ins d; spu_decode1(insn, pc, &d);',
                                 '    spu_ins d = port_decode_instruction(cache, pc, insn);')
             text = replace_once(text, '    uint32_t ring[64]; int rc=0, rn=0;',
