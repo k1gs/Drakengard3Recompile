@@ -69,5 +69,6 @@ def prepare(text):
          '    wait_for_gpu();\n\n    port_samplers_release();\n    port_feedback_release();')
     # The fixture is compiled against these exact generated production helpers.
     fixture=(root/'port/checks/samplers_gpu.inc').read_text(encoding='utf-8')
-    once('static void render_frame(void)', fixture+'\nstatic void render_frame(void)')
+    shadow_fixture=(root/'port/checks/shadow_compare_gpu.inc').read_text(encoding='utf-8')
+    once('static void render_frame(void)', fixture+'\n'+shadow_fixture+'\nstatic void render_frame(void)')
     return text

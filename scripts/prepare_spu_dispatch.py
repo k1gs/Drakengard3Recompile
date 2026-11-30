@@ -13,6 +13,23 @@ def prepare(sdk, output):
         source = sdk / 'runtime/spu' / (name + '.c')
         text = source.read_text(encoding='utf-8')
         if name == 'spu_channels':
+            # Registry entries are append-only. Ignore an empty address before
+            # looking through unrelated images in the same hash bucket. Entries
+            # that may have been evicted still go through the full registry.
+            text = '#include <stdatomic.h>\n' + text
+            hook = 'static uint32_t s_hash_head[SPU_FN_HASH_SIZE];'
+            text = replace_once(text, hook, hook + '''
+static _Atomic uint32_t port_registered_pc[0x40000 / 128];
+static int port_pc_may_be_registered(uint32_t pc)
+{
+    if ((pc & 3u) || pc >= 0x40000u) return 1;
+    return (atomic_load_explicit(&port_registered_pc[pc >> 7], memory_order_relaxed)
+            & (1u << ((pc >> 2) & 31u))) != 0;
+}''')
+            hook = '    uint32_t i = s_registry_count;'
+            text = replace_once(text, hook, '''    if (!(addr & 3u) && addr < 0x40000u)
+        atomic_fetch_or_explicit(&port_registered_pc[addr >> 7], 1u << ((addr >> 2) & 31u), memory_order_relaxed);
+''' + hook)
             # Notify queue waiters only after successful atomic publication and
             # after releasing the lock-line lock. Keep the SDK event-flag hook.
             for indent in ('            ', '        '):
@@ -94,6 +111,18 @@ static uint64_t spu_host_ns(void)
                 '        spu_dispatch_fn dsp=port_msdsp_lookup(ctx,pc);\n'
                 '        if(dsp) { ctx->pc=pc; __attribute__((musttail)) return dsp(ctx); }')
         else:
+            text = '#ifdef PORT_SPU_SSE41_SHUFFLE\n#include <windows.h>\n#endif\n' + text
+            hook = 'static int spu_step(spu_context* ctx)'
+            text = replace_once(text, hook, '#include "runtime/spu_decode_cache.inc"\n\n'
+                                'static int spu_step(spu_context* ctx, PortDecodeCache* cache)')
+            text = replace_once(text, '    spu_ins d; spu_decode1(insn, pc, &d);',
+                                '    spu_ins d = port_decode_instruction(cache, pc, insn);')
+            text = replace_once(text, '    uint32_t ring[64]; int rc=0, rn=0;',
+                                '    PortDecodeCache cache;\n    port_begin_decode(&cache);\n'
+                                '    uint32_t ring[64]; int rc=0, rn=0;')
+            text = replace_once(text, 'DSTC = spu_shufb(A,B,T);',
+                                'DSTC = port_interp_shuffle(cache, A, B, T);')
+            text = replace_once(text, 'if (spu_step(ctx))', 'if (spu_step(ctx, &cache))')
             # Capture the actual inputs of the observed decoder before stepping.
             # The local fixture can then compare native execution with this interpreter.
             text = replace_once(text, '    uint64_t steps = 0;', r'''    uint64_t steps = 0;
@@ -126,6 +155,9 @@ static uint64_t spu_host_ns(void)
             text = replace_once(text, old, old.replace('return 1;', 'port_spu_branch_missing(ctx); return 1;'))
             old = '        ctx->pc = pc; ctx->status = SPU_STATUS_STOPPED_BY_HALT; return 1;'
             text = replace_once(text, old, '        ctx->pc = pc; port_spu_branch_missing(ctx); return 1;')
+        if name == 'spu_channels':
+            hook = '    spu_lifted_fn dsp=(spu_lifted_fn)port_msdsp_lookup(ctx,lsa);'
+            text = replace_once(text, hook, '    if (!port_pc_may_be_registered(lsa)) return NULL;\n' + hook)
         text = resolve_local_includes(text, source, sdk)
         text = ('#include "spu_context.h"\nvoid port_spu_branch_missing(spu_context*);\n'
                 'typedef void (*port_msdsp_fn)(spu_context*);\n'

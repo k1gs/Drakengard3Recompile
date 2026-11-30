@@ -96,10 +96,15 @@ static void port_rt_copy_pipeline(void)
         "[numthreads(64,1,1)] void main(uint3 id:SV_DispatchThreadID){if(id.x>=words||id.y>=height)return;"
         /* Mode 3 takes the two D3D12 planes and emits an A8R8G8B8 view of
          * (depth24 << 8) | stencil. Its wordsPerPixel slot carries output pitch. */
-        "if(encoding==3){uint z=src.Load(id.y*nativePitch+id.x*4)&0x00ffffff;"
+        "if(encoding==3){uint z=src.Load(toGuest+id.y*nativePitch+id.x*4)&0x00ffffff;"
         "uint at=guestBase+id.y*guestPitch+id.x;"
         "uint s=(src.Load(at&~3u)>>((at&3u)*8))&255;"
         "dst.Store(id.y*wordsPerPixel+id.x*4,((z>>8)&255)|((z&255)<<8)|(s<<16)|((z&0xff0000)<<8));return;}"
+        "if(encoding==4){uint z=src.Load(toGuest+id.y*nativePitch+id.x*4)&0x00ffffff;"
+        "dst.Store(id.y*wordsPerPixel+id.x*4,asuint((float)z/16777215.0));return;}"
+        "if(encoding==5){uint at=toGuest+id.y*nativePitch+id.x*2;"
+        "uint z=(src.Load(at&~3u)>>((at&2u)*8))&0xffff;"
+        "dst.Store(id.y*wordsPerPixel+id.x*4,asuint((float)z/65535.0));return;}"
         "uint g=guestBase+(swizzled?(morton(id.x/wordsPerPixel,id.y)*wordsPerPixel+id.x%wordsPerPixel)*4:id.y*guestPitch+id.x*4);"
         "uint n=id.y*nativePitch+id.x*4;uint v=src.Load(toGuest?n:g);"
         "if(encoding==0)v=toGuest?((v<<8)|(v>>24)):((v>>8)|(v<<24));"

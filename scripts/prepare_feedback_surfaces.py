@@ -16,13 +16,20 @@ static u32 port_active_fp_samples;
 static u32 port_fp_sample_mask(const char* hlsl)
 {
     u32 mask=0;
-    /* The pinned decompiler emits a literal array index for every texture
-     * instruction. Declarations lack the dot and do not count as reads. */
+    /* The pinned decompiler emits literal units in both direct reads and
+     * shadow helper calls. Texture declarations alone do not read a unit. */
+    const int shadow = strstr(hlsl, "port_shadow_lookup(rsx_tex") != NULL;
     for(unsigned u=0;u<PORT_TEXTURE_UNITS;u++) {
         char needle[40];snprintf(needle,sizeof(needle),"rsx_tex[%u].",u);
         if(strstr(hlsl,needle)) mask|=1u<<u;
         snprintf(needle,sizeof(needle),"rsx_tex%u.",u);
         if(strstr(hlsl,needle)) mask|=1u<<u;
+        if (shadow) {
+            snprintf(needle, sizeof(needle), "port_shadow_lookup(rsx_tex[%u],", u);
+            if (strstr(hlsl, needle)) mask |= 1u << u;
+            snprintf(needle, sizeof(needle), "port_shadow_lookup(rsx_tex%u,", u);
+            if (strstr(hlsl, needle)) mask |= 1u << u;
+        }
     }
     return mask;
 }

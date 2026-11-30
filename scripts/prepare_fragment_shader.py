@@ -2,6 +2,7 @@
 
 from prepare_fragment_precision import prepare as prepare_fragment_precision
 import prepare_texture_gamma
+import prepare_shadow_sampling
 from prepare_texcoord_varyings import prepare_fragment_inputs, prepare_vertex_outputs
 
 
@@ -50,4 +51,4 @@ def prepare(sdk, output):
         case OP_DDX: snprintf(rhs, sizeof(rhs), "ddx(%s)", a); break;
         case OP_DDY: snprintf(rhs, sizeof(rhs), "ddy(%s)", a); break;''')
     fp_text = prepare_fragment_precision(fp_text)
-    return prepare_texture_gamma.fragment(fp_text)
+    return prepare_shadow_sampling.fragment(prepare_texture_gamma.fragment(fp_text))

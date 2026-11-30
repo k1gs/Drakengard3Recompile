@@ -6,6 +6,7 @@ extern "C"
 {
     int port_check_movie_skip();
     int port_check_video_mode();
+    int port_check_audio_clock();
     int port_check_graphics_config();
     int port_check_present_boundary();
     int port_check_queue_fence_gpu();
@@ -31,6 +32,7 @@ extern "C"
     int port_check_texture_prepass();
     int port_check_scissor_gpu();
     int port_check_samplers_gpu();
+    int port_check_shadow_compare_gpu();
     int port_check_mip_uploads_gpu();
     int port_check_stencil_gpu();
     int port_check_rt_lifetime_gpu();
@@ -50,6 +52,7 @@ extern "C"
     int port_check_indexed_vertices();
     int port_probe_gamepad();
     int port_check_msdsp();
+    int port_check_spu_interpreter_cache();
     int port_check_audio_decoder();
     int port_check_fragment_constants();
     int port_check_jobchain_resume();
@@ -79,6 +82,7 @@ struct Check
 };
 const Check checks[] = {
     {"--check-video-mode", port_check_video_mode},
+    {"--check-audio-clock", port_check_audio_clock},
     {"--check-graphics-config", port_check_graphics_config},
     {"--check-gcm-constant-packet", port_check_gcm_constant_packet},
     {"--check-nv0039", port_check_nv0039},
@@ -90,6 +94,7 @@ const Check checks[] = {
     {"--check-stencil-gpu", port_check_stencil_gpu},
     {"--check-mip-uploads-gpu", port_check_mip_uploads_gpu},
     {"--check-samplers-gpu", port_check_samplers_gpu},
+    {"--check-shadow-compare-gpu", port_check_shadow_compare_gpu},
     {"--check-scissor-gpu", port_check_scissor_gpu},
     {"--check-vblank-counter", port_check_vblank_counter},
     {"--check-texture-prepass", port_check_texture_prepass},
@@ -126,6 +131,7 @@ const Check checks[] = {
     {"--check-gpu-writer-gate", port_check_gpu_writer_gate},
     {"--check-spu-image-cache", port_check_spu_image_cache},
     {"--check-msdsp", port_check_msdsp},
+    {"--check-spu-interpreter-cache", port_check_spu_interpreter_cache},
     {"--check-audio-decoder", port_check_audio_decoder},
     {"--check-fragment-constants", port_check_fragment_constants},
     {"--check-jobchain-resume", port_check_jobchain_resume},

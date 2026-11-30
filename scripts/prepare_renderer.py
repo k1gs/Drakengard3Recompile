@@ -4,6 +4,7 @@ from pathlib import Path
 from prepare_fragment_shader import prepare as prepare_fragment_shader
 from prepare_texcoord_varyings import prepare_draw_output_mask
 import prepare_texture_gamma
+import prepare_shadow_sampling
 from prepare_texture_units import prepare as prepare_texture_units
 from prepare_frame_boundaries import prepare as prepare_frame_boundaries
 from prepare_texture_cache import prepare as prepare_texture_cache
@@ -810,8 +811,9 @@ static LRESULT CALLBACK d3d12_wndproc(''')
                 ID3D12Resource* depth_alias=port_depth_texture_alias(dr,_d,(unsigned)_u);
                 if(depth_alias) {
                     dr->tex_resource[_u]=depth_alias;
-                    srv_write(wslot,depth_alias,DXGI_FORMAT_R8G8B8A8_UNORM,
-                        rsx_remap_to_d3d(dr->tex[_u].ctrl1,0x85));
+                    const int scalar = (dr->tex[_u].fmt & 0x9fu) != 0x85u;
+                    srv_write(wslot, depth_alias, scalar ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM,
+                              scalar ? D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING : rsx_remap_to_d3d(dr->tex[_u].ctrl1,0x85));
                     return;
                 }
             }''')
@@ -923,6 +925,7 @@ static int off_rt_get(''')
     }
 ''' + shutdown)
     text=prepare_texture_gamma.renderer(text)
+    text=prepare_shadow_sampling.renderer(text)
     text=prepare_index_upload(text)
     text='#include "runtime/fifo_profile.h"\n'+text
     replace('static void render_frame(void)\n{', '''static void render_frame_commands(void);

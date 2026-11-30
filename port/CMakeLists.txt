@@ -105,6 +105,7 @@ set(PORT_DIAGNOSTIC_SOURCES
     diagnostics/overlay/overlay_painter.cpp
 )
 set(PORT_CHECK_SOURCES
+    checks/audio_clock.c
     checks/registry.cpp
     checks/video_mode.c
     checks/graphics_config.cpp
@@ -134,6 +135,7 @@ set(PORT_PREPARED_SOURCES
     "${CMAKE_CURRENT_BINARY_DIR}/cellSpurs_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/cellGcmSys_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/cellPad_compat.c"
+    "${CMAKE_CURRENT_BINARY_DIR}/cellAudio_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/cellVideoOut_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/rsx_d3d12_backend_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/rsx_fp_decompiler_compat.c"
@@ -195,6 +197,21 @@ if(SPU_SOURCES)
             set_source_files_properties(${SPU_SOURCES} PROPERTIES
                 COMPILE_OPTIONS "-O2;-w;-include;${CMAKE_CURRENT_SOURCE_DIR}/spu_guard.h")
         endif()
+    endif()
+endif()
+
+# The interpreter runs audio code between lifted functions. Keep baseline
+# x64 instructions in the interpreter, with a runtime check for the SIMD shuffle.
+if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/spu_interp_compat.c" APPEND
+        PROPERTY COMPILE_OPTIONS "-O2;-ffp-contract=off")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+        target_sources(${PROJECT_NAME} PRIVATE runtime/spu_shuffle_sse41.c)
+        set_source_files_properties(runtime/spu_shuffle_sse41.c PROPERTIES
+            INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
+            COMPILE_OPTIONS "-O2;-msse4.1")
+        set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/spu_interp_compat.c" APPEND
+            PROPERTY COMPILE_DEFINITIONS PORT_SPU_SSE41_SHUFFLE)
     endif()
 endif()
 

@@ -68,7 +68,8 @@ static void port_snapshot_depth(D3D12DrawRecord* dr,const rsx_state* st)
     k->width=st->surface_clip_x+st->surface_clip_w;
     k->height=st->surface_clip_y+st->surface_clip_h;
     u32 bpp=k->format==1 ? 2 : 4;
-    /* Linear pitch may cover a wider allocation than the current clip. */
+    /* DSV storage retains the established pitch-sized extent; consumers use
+     * their declared texture extent when creating a private sampling view. */
     if(k->pitch/bpp>k->width) k->width=k->pitch/bpp;
     if(k->address==0xFFFFFFFFu || !k->width || !k->height || k->width>16384 || k->height>16384) {
         fprintf(stderr,"[depth] invalid attachment layout/address\n");abort();
@@ -76,12 +77,20 @@ static void port_snapshot_depth(D3D12DrawRecord* dr,const rsx_state* st)
 }
 
 typedef struct {
+    ID3D12Resource* texture;
+    ID3D12Resource* pixels;
+    u32 x, y, width, height;
+    u64 generation;
+} PortDepthSnapshot;
+
+typedef struct {
     PortDepthKey key;
     ID3D12Resource* resource;
-    ID3D12Resource* packed_view;
-    ID3D12Resource* packed_planes;
-    ID3D12Resource* packed_rgba;
-    int written,linear_writer,packed_current;
+    ID3D12Resource* plane_buffer;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT planes[2];
+    PortDepthSnapshot views[PORT_TEXTURE_UNITS][2];
+    u64 generation, plane_generation;
+    u32 layout;
     ID3D12DescriptorHeap* heap;
     D3D12_CPU_DESCRIPTOR_HANDLE view;
 } PortDepthSurface;
@@ -142,9 +151,14 @@ static void port_release_depth_surfaces(void)
     for(unsigned i=0;i<port_depth_count;i++) {
         PortDepthSurface* s=&port_depth_surfaces[i];
         if(s->resource) s->resource->lpVtbl->Release(s->resource);
-        if(s->packed_view) s->packed_view->lpVtbl->Release(s->packed_view);
-        if(s->packed_planes) s->packed_planes->lpVtbl->Release(s->packed_planes);
-        if(s->packed_rgba) s->packed_rgba->lpVtbl->Release(s->packed_rgba);
+        if(s->plane_buffer) s->plane_buffer->lpVtbl->Release(s->plane_buffer);
+        for (unsigned unit = 0; unit < PORT_TEXTURE_UNITS; ++unit) {
+            for (unsigned packed = 0; packed < 2; ++packed) {
+                PortDepthSnapshot* view = &s->views[unit][packed];
+                if (view->texture) view->texture->lpVtbl->Release(view->texture);
+                if (view->pixels) view->pixels->lpVtbl->Release(view->pixels);
+            }
+        }
         if(s->heap) s->heap->lpVtbl->Release(s->heap);
     }
     free(port_depth_surfaces);port_depth_surfaces=NULL;port_depth_count=port_depth_capacity=0;
