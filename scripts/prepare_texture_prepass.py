@@ -8,6 +8,25 @@ def prepare(text):
         if text.count(old) != 1:
             raise ValueError('Pinned texture prepass anchor changed: '+old[:90])
         text=text.replace(old,new)
+    # All per-draw SRV writers, including the feedback pass, share srv_write_ex.
+    # The small table belongs to this renderer and resets on heap creation.
+    once('    ID3D12DescriptorHeap* srv_heap;',
+         '    ID3D12DescriptorHeap* draw_null_heap;\n'
+         '    u8 draw_null_views[SRV_HEAP_SIZE - DRAW_SRV_BASE];\n'
+         '    ID3D12DescriptorHeap* srv_heap;')
+    once('static D3D12State s_d3d;', '''static D3D12State s_d3d;
+static void port_reset_draw_null_views(ID3D12DescriptorHeap* heap);''')
+    once('                D3D12_SHADER_RESOURCE_VIEW_DESC nv = {0};',
+         '                port_reset_draw_null_views(s_d3d.srv_heap);\n'
+         '                D3D12_SHADER_RESOURCE_VIEW_DESC nv = {0};')
+    once('static void srv_write_ex(', '#include "renderer/textures/null_views.inc"\n\nstatic void srv_write_ex(')
+    writer_start = text.index('static void srv_write_ex(')
+    writer_body = text.index('    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};', writer_start)
+    if text[writer_start:writer_body].count('{') != 1:
+        raise ValueError('Pinned texture descriptor writer changed')
+    text = text[:writer_body] + (
+        '    if (port_reuse_draw_null_view(heap_slot, res, fmt, mapping, cube)) return;\n'
+    ) + text[writer_body:]
     begin=text.index('        double _sv0 = perf_on() ? perf_now() : 0.0;')
     end=text.index('        if (perf_on()) s_perf_srv += perf_now() - _sv0;',begin)
     block=text[begin:end]
@@ -56,8 +75,11 @@ static void port_null_texture_unit(D3D12DrawRecord* dr,u32 draw,int unit)
 {
     u32 slot=DRAW_SRV_BASE+draw*PORT_TEXTURE_UNITS+(u32)unit;
     /* Retain the view dimension expected by the selected shader's cube key. */
+    int cube = 0;
+    if (!port_reuse_null_srvs || (dr->tex[unit].set && dr->tex[unit].cube))
+        cube = (dr_cube_mask(dr) >> unit) & 1u;
     srv_write_ex(slot,NULL,DXGI_FORMAT_R8G8B8A8_UNORM,
-                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,(dr_cube_mask(dr)>>unit)&1u);
+                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,cube);
 }
 static void port_resolve_texture_unit(D3D12DrawRecord* dr,u32 _d,int _u)
 {

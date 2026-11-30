@@ -74,7 +74,7 @@ int port_check_samplers_gpu(void)
     SAMPLER_TRY(device->lpVtbl->CreateDescriptorHeap(device,&hd,&IID_ID3D12DescriptorHeap,&heap));
     D3D12_CPU_DESCRIPTOR_HANDLE rtv;heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap,&rtv);
     D3D12_RESOURCE_DESC td={0};td.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    td.Width=13;td.Height=1;td.DepthOrArraySize=1;td.MipLevels=1;td.Format=pd.RTVFormats[0];td.SampleDesc.Count=1;
+    td.Width=15;td.Height=1;td.DepthOrArraySize=1;td.MipLevels=1;td.Format=pd.RTVFormats[0];td.SampleDesc.Count=1;
     td.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     D3D12_HEAP_PROPERTIES hp={0};hp.Type=D3D12_HEAP_TYPE_DEFAULT;
     SAMPLER_TRY(device->lpVtbl->CreateCommittedResource(device,&hp,D3D12_HEAP_FLAG_NONE,&td,
@@ -94,21 +94,51 @@ int port_check_samplers_gpu(void)
     if(texture_slot<0) goto cleanup;
     source_texture=s_d3d.vp_tex[texture_slot].res;
     source_texture->lpVtbl->AddRef(source_texture);
-    hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=1;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    enum { real_slot = DRAW_SRV_BASE, replaced_texture, replaced_cube };
+    hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=replaced_cube+1;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     SAMPLER_TRY(device->lpVtbl->CreateDescriptorHeap(device,&hd,&IID_ID3D12DescriptorHeap,&srv_heap));
     s_d3d.srv_heap=srv_heap;
     s_d3d.srv_inc=device->lpVtbl->GetDescriptorHandleIncrementSize(device,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    srv_write_ex(0,source_texture,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,0);
+    port_reset_draw_null_views(srv_heap);
+    const UINT mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    const DXGI_FORMAT rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const u64 requests_before = port_null_srv_requests;
+    const u64 reused_before = port_null_srv_reused;
+    srv_write_ex(real_slot, NULL, rgba, mapping, 0);
+    srv_write_ex(replaced_texture, NULL, rgba, mapping, 0);
+    srv_write_ex(replaced_cube, NULL, rgba, mapping, 1);
+    srv_write_ex(replaced_cube, NULL, rgba, mapping, 1);
+    srv_write_ex(real_slot, NULL, rgba, mapping, 0);
+    int null_tracking = port_null_srv_requests == requests_before + 5 &&
+                        port_null_srv_reused == reused_before + 2;
+
+    /* Heap creation can return the same address. Its first request must write. */
+    port_reset_draw_null_views(srv_heap);
+    srv_write_ex(replaced_cube, NULL, rgba, mapping, 1);
+    srv_write_ex(replaced_cube, NULL, rgba, mapping, 0);
+    srv_write_ex(replaced_cube, NULL, DXGI_FORMAT_R8_UNORM, mapping, 0);
+    srv_write_ex(replaced_cube, NULL, rgba, mapping, 0);
+    const UINT reversed = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(2, 1, 0, 3);
+    srv_write_ex(replaced_cube, NULL, rgba, reversed, 0);
+    srv_write_ex(replaced_cube, NULL, rgba, mapping, 0);
+    srv_write_ex(replaced_texture, NULL, rgba, mapping, 0);
+    srv_write_ex(replaced_texture, source_texture, rgba, mapping, 0);
+    srv_write_ex(replaced_texture, NULL, rgba, mapping, 0);
+    srv_write_ex(replaced_texture, NULL, rgba, mapping, 0);
+    srv_write_ex(real_slot, NULL, rgba, mapping, 0);
+    srv_write_ex(real_slot, source_texture, rgba, mapping, 0);
+    null_tracking = null_tracking && port_null_srv_requests == requests_before + 13 &&
+                    port_null_srv_reused == reused_before + 3;
     D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu;srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(srv_heap,&srv_gpu);
     const float black[4]={0,0,0,1};
     list->lpVtbl->ClearRenderTargetView(list,rtv,black,0,NULL);
     list->lpVtbl->SetGraphicsRootSignature(list,root);list->lpVtbl->SetPipelineState(list,pso);
     list->lpVtbl->OMSetRenderTargets(list,1,&rtv,FALSE,NULL);
-    D3D12_VIEWPORT vp={0,0,13,1,0,1};list->lpVtbl->RSSetViewports(list,1,&vp);
+    D3D12_VIEWPORT vp={0,0,15,1,0,1};list->lpVtbl->RSSetViewports(list,1,&vp);
     list->lpVtbl->IASetPrimitiveTopology(list,D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     port_samplers_begin_batch();
     D3D12_GPU_DESCRIPTOR_HANDLE first={0};ID3D12DescriptorHeap* first_heap=NULL;int reuse=0,pages=0;
-    for(unsigned i=0;i<13;i++) {
+    for(unsigned i=0;i<15;i++) {
         dr.tex[0].sampler_address=0x00030301;dr.tex[0].sampler_filter=0x01010000;
         dr.tex[0].sampler_control=0xFFFu<<7;dr.tex[0].sampler_border=0xFFFFFF00;
         float coords[4]={1.25f,0.5f,0,0};
@@ -130,7 +160,10 @@ int port_check_samplers_gpu(void)
         if(i==0) first=port_sampler_table(&dr,1,&first_heap);
         if(i==12) {ID3D12DescriptorHeap* again_heap=NULL;D3D12_GPU_DESCRIPTOR_HANDLE again=port_sampler_table(&dr,1,&again_heap);reuse=again.ptr==first.ptr && again_heap==first_heap;}
         port_bind_samplers(&dr,1u|0x8000u);
-        list->lpVtbl->SetGraphicsRootDescriptorTable(list,1,srv_gpu);
+        const u32 texture_slot_for_case = i < 13 ? real_slot : replaced_texture + (i - 13);
+        D3D12_GPU_DESCRIPTOR_HANDLE view = srv_gpu;
+        view.ptr += (u64)texture_slot_for_case * s_d3d.srv_inc;
+        list->lpVtbl->SetGraphicsRootDescriptorTable(list,1,view);
         list->lpVtbl->SetGraphicsRoot32BitConstants(list,0,4,coords,0);
         D3D12_RECT rect={(LONG)i,0,(LONG)i+1,1};list->lpVtbl->RSSetScissorRects(list,1,&rect);
         list->lpVtbl->DrawInstanced(list,3,1,0,0);
@@ -151,17 +184,25 @@ int port_check_samplers_gpu(void)
     if(WaitForSingleObject(event,5000)!=WAIT_OBJECT_0 || fence->lpVtbl->GetCompletedValue(fence)<1) abort();
     unsigned char* data=NULL;D3D12_RANGE range={0,(SIZE_T)total};
     SAMPLER_TRY(readback->lpVtbl->Map(readback,0,&range,(void**)&data));
-    static const unsigned char expected[13][3]={{255,0,0},{0,0,255},{0,0,255},{255,255,0},
-        {128,0,128},{255,0,0},{0,255,0},{0,255,0},{255,0,0},{128,128,0},{0,255,0},{0,0,255},{255,0,0}};
-    ok=reuse && pages>=2;
-    for(unsigned x=0;x<13;x++) {
-        unsigned char* px=data+fp.Offset+x*4;int pixel_ok=px[3]==255;
-        for(unsigned c=0;c<3;c++) if(abs((int)px[c]-(int)expected[x][c])>1) pixel_ok=0;
+    static const unsigned char expected[15][4] = {
+        {255,0,0,255}, {0,0,255,255}, {0,0,255,255}, {255,255,0,255}, {128,0,128,255},
+        {255,0,0,255}, {0,255,0,255}, {0,255,0,255}, {255,0,0,255}, {128,128,0,255},
+        {0,255,0,255}, {0,0,255,255}, {255,0,0,255}, {0,0,0,0}, {0,0,0,0}
+    };
+    ok=reuse && pages>=2 && null_tracking;
+    for(unsigned x=0;x<15;x++) {
+        const unsigned char* px = data + fp.Offset + x * 4;
+        int pixel_ok = px[3] == expected[x][3];
+        for (unsigned c = 0; c < 3; ++c) {
+            if (abs((int)px[c] - (int)expected[x][c]) > (x < 13 ? 1 : 0))
+                pixel_ok = 0;
+        }
         if(pixel_ok) matched++;else {ok=0;fprintf(stderr,"[sampler-test] case=%u rgba=%u,%u,%u,%u\n",x,px[0],px[1],px[2],px[3]);}
     }
     D3D12_RANGE written={0,0};readback->lpVtbl->Unmap(readback,0,&written);
 cleanup:
-    fprintf(stderr,"[compat-check] sampler GPU device=%s decode=%d unsupported=%d pixels=%u/13 %s hr=%08lX\n",
+    port_reset_draw_null_views(NULL);
+    fprintf(stderr,"[compat-check] sampler GPU device=%s decode=%d unsupported=%d pixels=%u/15 %s hr=%08lX\n",
         software?"WARP":"hardware",decode,unsupported,matched,ok?"PASS":"FAIL",(unsigned long)hr);
     port_mip_release_cache();port_samplers_release();s_d3d.device=NULL;s_d3d.cmd_list=NULL;s_d3d.srv_heap=NULL;
     if(event) CloseHandle(event);

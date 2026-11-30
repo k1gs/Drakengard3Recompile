@@ -9,6 +9,9 @@ static int port_use_local_index_base = 1;
 static int port_fast_vertex_expansion = 1;
 static int port_use_index_upload = 1;
 static int port_use_vertex_attributes = 1;
+static int port_reuse_null_srvs = 1;
+static u64 port_null_srv_requests;
+static u64 port_null_srv_reused;
 static int port_legacy_screen_copy;
 static unsigned port_screen_copy_count;
 static u64 port_screen_copy_bytes;
@@ -57,6 +60,7 @@ static void port_update_perf_comparisons(void)
     static PortPerfComparison zpass = {NULL, -1}, indices = {NULL, -1}, expansion = {NULL, -1};
     static PortPerfComparison queue = {NULL, -1};
     static PortPerfComparison screen_copy = {NULL, -1};
+    static PortPerfComparison null_srvs = {NULL, -1};
     static PortPerfComparison upload = {NULL, -1};
     static PortPerfComparison attributes = {NULL, -1};
     static const char *verify_trigger, *attribute_verify_trigger;
@@ -69,6 +73,7 @@ static void port_update_perf_comparisons(void)
         expansion.trigger = getenv("PORT_VERTEX_EXPAND_COMPARE_TRIGGER");
         queue.trigger = getenv("PORT_QUEUE_FENCE_COMPARE_TRIGGER");
         screen_copy.trigger = getenv("PORT_SCREEN_COPY_COMPARE_TRIGGER");
+        null_srvs.trigger = getenv("PORT_NULL_SRV_COMPARE_TRIGGER");
         upload.trigger = getenv("PORT_INDEX_UPLOAD_COMPARE_TRIGGER");
         verify_trigger = getenv("PORT_INDEX_UPLOAD_VERIFY_TRIGGER");
         attributes.trigger = getenv("PORT_VERTEX_ATTRIBUTES_COMPARE_TRIGGER");
@@ -90,6 +95,11 @@ static void port_update_perf_comparisons(void)
     port_screen_copy_bytes = 0;
     int screen_mode = port_next_compare_mode(&screen_copy, "screen-copy-compare");
     if (screen_mode >= 0) port_legacy_screen_copy = !screen_mode;
+    fprintf(stderr, "[null-srv] requested=%llu reused=%llu written=%llu\n",
+            port_null_srv_requests, port_null_srv_reused, port_null_srv_requests - port_null_srv_reused);
+    port_null_srv_requests = port_null_srv_reused = 0;
+    int null_mode = port_next_compare_mode(&null_srvs, "null-srv-compare");
+    if (null_mode >= 0) port_reuse_null_srvs = null_mode;
     int queue_mode = port_next_compare_mode(&queue, "queue-fence-compare");
     if (queue_mode >= 0) port_reuse_queue_ticket = queue_mode;
     fprintf(stderr, "[index-upload] expanded=%llu indices=%llu vertices=%llu reused=%llu\n",
