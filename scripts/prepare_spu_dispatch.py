@@ -1,4 +1,6 @@
 """Make unresolved SPU dispatch and interpreter gaps fail with a local LS capture."""
+import re
+
 from compat_source import resolve_local_includes
 
 
@@ -6,6 +8,88 @@ def replace_once(text, old, new):
     if text.count(old) != 1:
         raise ValueError('Pinned SPU dispatch source changed: ' + old[:80])
     return text.replace(old, new)
+
+
+def specialize_interpreter_operands(text):
+    """Decode operands in the SDK case that consumes them."""
+    groups = {
+        'SIGNED7': 'shli shlhi roti rotmi rotmai rothi shlqbii shlqbyi rotqbii rotqbyi rotqmbyi rotqmbii',
+        'UNSIGNED7': 'cbd chd cwd cdd',
+        'UNSIGNED8': 'cflts cfltu csflt cuflt',
+        'SIGNED10': ('ai sfi ahi sfhi mpyi andi ori xori andbi andhi orhi orbi xorhi xorbi '
+                     'ceqi cgti clgti ceqbi cgtbi clgtbi ceqhi cgthi clgthi heqi hgti hlgti'),
+        'QUAD_OFFSET': 'lqd stqd',
+        'SIGNED16': 'il',
+        'UNSIGNED16': 'ilh ilhu iohl fsmbi',
+        'UNSIGNED18': 'ila',
+        'STOP_CODE': 'stop',
+        'IMMEDIATE_NONE': 'stopd',
+        'ABSOLUTE_QUAD': 'lqa stqa',
+        'RELATIVE_QUAD': 'lqr stqr',
+        'ABSOLUTE_BRANCH': 'bra brasl',
+        'RELATIVE_BRANCH': 'br brsl brz brnz brhz brhnz',
+    }
+    formats = {op: fmt for fmt, ops in groups.items() for op in ops.split()}
+    checks = {}
+
+    def operands(match):
+        cases, body = match.groups()
+        names = re.findall(r'case SPU_(\w+):', cases)
+        if re.search(r'\bI\b', body):
+            immediate = {
+                op: formats[op] for op in names
+                if op in formats and not formats[op].endswith(('BRANCH', 'QUAD'))
+            }
+            if not immediate:
+                raise ValueError('Missing SPU immediate format: ' + cases)
+            checks.update(immediate)
+            variants = set(immediate.values())
+            if variants == {'STOP_CODE', 'IMMEDIATE_NONE'}:
+                expr = '(op == SPU_stop ? port_decode_immediate(PORT_STOP_CODE, insn) : 0)'
+            elif len(variants) == 1:
+                expr = f'port_decode_immediate(PORT_{variants.pop()}, insn)'
+            else:
+                raise ValueError('Mixed SPU immediate formats: ' + cases)
+            body = re.sub(r'\bI\b', expr, body)
+        if 'd.tgt' in body:
+            targets = {
+                op: formats[op] for op in names
+                if op in formats and formats[op].endswith(('BRANCH', 'QUAD'))
+            }
+            if not targets:
+                raise ValueError('Missing SPU target format: ' + cases)
+            checks.update(targets)
+            absolute = [op for op, fmt in targets.items() if fmt.startswith('ABSOLUTE')]
+            base = 'pc'
+            if len(absolute) == len(targets):
+                base = '0'
+            elif len(absolute) == 1:
+                base = f'(op == SPU_{absolute[0]} ? 0 : pc)'
+            elif absolute:
+                raise ValueError('Mixed SPU absolute and relative targets: ' + cases)
+            mask = '0x3fff0u' if all(fmt.endswith('QUAD') for fmt in targets.values()) else '0x3ffffu'
+            body = body.replace('d.tgt', f'port_decode_target(insn, {base}, {mask})')
+        return cases + body
+
+    step_start = 'static inline int spu_step(spu_context* ctx)'
+    step_end = 'uint32_t g_spu_interp_last_pc = 0;'
+    start, end = text.index(step_start), text.index(step_end)
+    step = text[start:end]
+    step = replace_once(step, '    spu_ins d; spu_decode1(insn, pc, &d);',
+                        '    const spu_op op = (spu_op)port_opcodes[insn >> 21];')
+    step = re.sub(r'((?:case SPU_\w+:\s*)+)(.*?)(?=case SPU_|\Z)', operands, step, flags=re.S)
+    if checks != formats:
+        raise ValueError('SPU interpreter operand cases changed: ' + ', '.join(sorted(formats.keys() - checks.keys())))
+    step = step.replace('d.op', 'op').replace('d.ch', 'port_register_index(insn, 7)')
+    if re.search(r'\bd\.|\bI\b', step):
+        raise ValueError('Unhandled SPU interpreter operand')
+    table = 'static const enum PortOperandFormat port_step_formats[SPU_OP_COUNT] = {\n'
+    table += ''.join(f'    [SPU_{op}] = PORT_{fmt},\n' for op, fmt in sorted(checks.items()))
+    table += '};\n#include "checks/spu_instruction_decode.inc"\n\n'
+    text = text[:start] + step + table + text[end:]
+    for field, shift in (('rt', 0), ('ra', 7), ('rb', 14), ('rc', 21)):
+        text = text.replace(f'ctx->gpr[d.{field}]', f'ctx->gpr[port_register_index(insn, {shift})]')
+    return replace_once(text, '#define I   (d.imm)\n', '')
 
 
 def prepare(sdk, output):
@@ -110,7 +194,6 @@ static uint64_t spu_host_ns(void)
             # store and register state across consecutive guest instructions.
             text = replace_once(text, hook, '''#include "runtime/spu_opcode_table.inc"
 #include "runtime/spu_registry_bitmap.h"
-#include "checks/spu_instruction_decode.inc"
 
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((always_inline))
@@ -119,8 +202,7 @@ static inline int spu_step(spu_context* ctx)''')
             lookup = '|| spu_lifted_lookup(ctx, ctx->pc)'
             text = replace_once(text, lookup,
                                 '|| (port_pc_may_be_registered(ctx->pc) && spu_lifted_lookup(ctx, ctx->pc))')
-            text = replace_once(text, '    spu_ins d; spu_decode1(insn, pc, &d);',
-                                '    spu_ins d = port_decode_word(insn, pc);')
+            text = specialize_interpreter_operands(text)
             text = replace_once(text, '    uint32_t ring[64]; int rc=0, rn=0;',
                                 '    port_begin_decode();\n'
                                 '    uint32_t ring[64]; int rc=0, rn=0;')
