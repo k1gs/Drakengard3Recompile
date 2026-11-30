@@ -200,17 +200,19 @@ if(SPU_SOURCES)
     endif()
 endif()
 
-# The interpreter runs audio code between lifted functions. Keep baseline
-# x64 instructions in the interpreter, with a runtime check for the SIMD shuffle.
+# Keep baseline x64 instructions in the interpreter and the lifted SPU units.
+# The shuffle dispatcher checks CPU support before calling the SSE4.1 leaf.
 if(CMAKE_C_COMPILER_ID MATCHES "Clang")
     set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/spu_interp_compat.c" APPEND
         PROPERTY COMPILE_OPTIONS "-O2;-ffp-contract=off")
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+    if(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
         target_sources(${PROJECT_NAME} PRIVATE runtime/spu_shuffle_sse41.c)
         set_source_files_properties(runtime/spu_shuffle_sse41.c PROPERTIES
             INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
-            COMPILE_OPTIONS "-O2;-msse4.1")
+            COMPILE_OPTIONS "-O2")
         set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/spu_interp_compat.c" APPEND
+            PROPERTY COMPILE_DEFINITIONS PORT_SPU_SSE41_SHUFFLE)
+        set_property(SOURCE runtime/spu_shuffle_sse41.c ${SPU_SOURCES} APPEND
             PROPERTY COMPILE_DEFINITIONS PORT_SPU_SSE41_SHUFFLE)
     endif()
 endif()

@@ -207,7 +207,7 @@ static inline int spu_step(spu_context* ctx)''')
                                 '    port_begin_decode();\n'
                                 '    uint32_t ring[64]; int rc=0, rn=0;')
             text = replace_once(text, 'DSTC = spu_shufb(A,B,T);',
-                                'DSTC = port_interp_shuffle(A, B, T);')
+                                'DSTC = port_spu_shuffle(A, B, T);')
             # Capture the actual inputs of the observed decoder before stepping.
             # The local fixture can then compare native execution with this interpreter.
             text = replace_once(text, '    uint64_t steps = 0;', r'''    uint64_t steps = 0;

@@ -53,7 +53,7 @@ int port_check_spu_interpreter_cache(void)
     for (unsigned selector = 0; selector < 256; ++selector) {
         for (unsigned lane = 0; lane < 16; ++lane) control._u8[lane] = (uint8_t)(selector + lane);
         u128 expected = spu_shufb(a, b, control);
-        u128 actual = port_interp_shuffle(a, b, control);
+        u128 actual = port_spu_shuffle(a, b, control);
         if (memcmp(&expected, &actual, sizeof(actual))) return 1;
     }
     fprintf(stderr, "[compat-check] SPU opcode and operands: %u word/PC comparisons, 4096 shuffle lanes PASS\n",

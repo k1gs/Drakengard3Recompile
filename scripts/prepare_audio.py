@@ -11,6 +11,26 @@ def prepare(sdk, output):
         raise ValueError('Pinned cellAudio ring read changed')
     source = source.replace(mix, '#include "runtime/audio_ring_profile.h"\n' + mix)
     source = source.replace(slot, slot + '\n        port_audio_profile_ring((unsigned)p, port, block_idx);')
+
+    # Expose the number of frames actually handed to the Windows device.
+    wasapi = source.index('static void audio_backend_submit(const float* stereo_samples, u32 num_samples)\n'
+                          '{\n    if (!s_wasapi_render) return;')
+    finish = source.index('#endif /* AUDIO_BACKEND_WASAPI */', wasapi)
+    section = source[wasapi:finish]
+    changes = (
+        ('static void audio_backend_submit(', 'static u32 audio_backend_submit('),
+        ('if (!s_wasapi_render) return;', 'if (!s_wasapi_render) return 0;'),
+        ('if (num_samples == 0) return;', 'if (num_samples == 0) return 0;'),
+        ('        s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples, 0);\n    }',
+         '        hr = s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples, 0);\n'
+         '        if (SUCCEEDED(hr)) return num_samples;\n    }\n    return 0;'),
+    )
+    for old, new in changes:
+        if section.count(old) != 1:
+            raise ValueError('Pinned WASAPI submission changed: ' + old)
+        section = section.replace(old, new)
+    source = source[:wasapi] + section + source[finish:]
+
     begin = source.index('    /* Pace to the device clock.')
     end = source.index('        /* Mix and submit one block */', begin)
     if source[begin:end].count('const int room = audio_backend_room();') != 1:
@@ -43,6 +63,18 @@ def prepare(sdk, output):
         raise ValueError('Pinned Windows cellAudio thread changed')
     source = source.replace(scope, '#ifdef _WIN32\n#include "runtime/audio_timer_win.h"\n'
                             'static unsigned __stdcall audio_mix_thread_func')
+    submit = ('        audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);\n'
+              '        /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */')
+    if source.count(submit) != 1:
+        raise ValueError('Pinned Windows cellAudio submission changed')
+    source = source.replace(submit, '''#if AUDIO_BACKEND_WASAPI
+        const u32 accepted = audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
+        if (measure) timing.accepted_frames += accepted;
+#else
+        audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
+#endif
+        if (measure) timing.mixed_blocks++;
+        /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */''')
     report = '                n = z = 0; d0 = g_audio_dropped; t0 = now;'
     if source.count(report) != 1:
         raise ValueError('Pinned Windows cellAudio statistics changed')

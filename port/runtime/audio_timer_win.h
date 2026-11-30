@@ -9,6 +9,7 @@ typedef struct {
 typedef struct {
     int64_t last, shortest, longest;
     unsigned full, empty;
+    uint64_t mixed_blocks, accepted_frames;
 } PortAudioTiming;
 
 static PortAudioTimer port_audio_timer_start(void)
@@ -57,9 +58,10 @@ static void port_audio_note_period(PortAudioTiming* timing, int64_t now, int pad
 
 static void port_audio_report_timing(PortAudioTiming* timing, int64_t frequency)
 {
-    fprintf(stderr, "[audio-clock] interval_us=%lld..%lld empty_device=%u full_waits=%u\n",
+    fprintf(stderr, "[audio-clock] interval_us=%lld..%lld empty_device=%u full_waits=%u mixed_blocks=%llu accepted_frames=%llu\n",
             (long long)(timing->shortest * 1000000 / frequency),
-            (long long)(timing->longest * 1000000 / frequency), timing->empty, timing->full);
+            (long long)(timing->longest * 1000000 / frequency), timing->empty, timing->full,
+            (unsigned long long)timing->mixed_blocks, (unsigned long long)timing->accepted_frames);
     timing->shortest = timing->longest = 0;
     timing->full = timing->empty = 0;
 }

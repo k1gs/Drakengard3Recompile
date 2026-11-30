@@ -12,10 +12,7 @@ enum PortOperandFormat {
 _Static_assert(SPU_OP_COUNT <= 256, "SPU opcode table needs a wider entry");
 static uint8_t port_opcodes[2048];
 static INIT_ONCE port_opcodes_once = INIT_ONCE_STATIC_INIT;
-#ifdef PORT_SPU_SSE41_SHUFFLE
-extern u128 port_spu_shuffle_sse41(u128, u128, u128);
-static int port_vector_shuffle;
-#endif
+#include "spu_shuffle.h"
 
 static BOOL CALLBACK port_initialize_opcodes(PINIT_ONCE once, PVOID parameter, PVOID* context)
 {
@@ -27,23 +24,12 @@ static BOOL CALLBACK port_initialize_opcodes(PINIT_ONCE once, PVOID parameter, P
         spu_decode1(prefix << 21, 0, &reference);
         port_opcodes[prefix] = (uint8_t)reference.op;
     }
-#ifdef PORT_SPU_SSE41_SHUFFLE
-    port_vector_shuffle = IsProcessorFeaturePresent(PF_SSE4_1_INSTRUCTIONS_AVAILABLE);
-#endif
     return TRUE;
 }
 
 static void port_begin_decode(void)
 {
     InitOnceExecuteOnce(&port_opcodes_once, port_initialize_opcodes, NULL, NULL);
-}
-
-static inline u128 port_interp_shuffle(u128 a, u128 b, u128 selectors)
-{
-#ifdef PORT_SPU_SSE41_SHUFFLE
-    if (port_vector_shuffle) return port_spu_shuffle_sse41(a, b, selectors);
-#endif
-    return spu_shufb(a, b, selectors);
 }
 
 static inline unsigned port_register_index(uint32_t word, unsigned shift)
