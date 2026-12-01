@@ -89,13 +89,15 @@ typedef struct {
     ID3D12Resource* plane_buffer;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT planes[2];
     PortDepthSnapshot views[PORT_TEXTURE_UNITS][2];
-    u64 generation, plane_generation;
+    u64 generation, depth_generation, stencil_generation;
+    u64 plane_depth_generation, plane_stencil_generation;
     u32 layout;
     ID3D12DescriptorHeap* heap;
     D3D12_CPU_DESCRIPTOR_HANDLE view;
 } PortDepthSurface;
 static PortDepthSurface* port_depth_surfaces;
 static unsigned port_depth_count,port_depth_capacity;
+static u64 port_depth_copy_counts[2];
 
 static int port_find_depth(const PortDepthSurface* surfaces,unsigned count,const PortDepthKey* key)
 {
@@ -138,6 +140,9 @@ static D3D12_CPU_DESCRIPTOR_HANDLE port_depth_view(const D3D12DrawRecord* dr)
     D3D12_DEPTH_STENCIL_VIEW_DESC vd={0};vd.Format=port_depth_format(s->key.format);vd.ViewDimension=D3D12_DSV_DIMENSION_TEXTURE2D;
     s->heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s->heap,&s->view);
     s_d3d.device->lpVtbl->CreateDepthStencilView(s_d3d.device,s->resource,&vd,s->view);
+    /* A first stencil-only writer leaves depth at generation zero. A later
+     * packed reader still needs the actual contents of both D3D12 planes. */
+    s->plane_depth_generation = s->plane_stencil_generation = UINT64_MAX;
     port_depth_count++;
     if(getenv("D3D12_DBG")) fprintf(stderr,"[depth] surface=%u address=%08X dma=%08X %ux%u format=%u\n",
         port_depth_count,s->key.address,s->key.dma,s->key.width,s->key.height,s->key.format);
@@ -254,7 +259,14 @@ def prepare_commands(sdk, output):
     anchor = 'int rsx_process_method(rsx_state* state, u32 method, u32 data)\n{'
     if text.count(anchor) != 1:
         raise ValueError('Pinned RSX method entry changed')
-    text = text.replace(anchor, anchor + '\n    if(method==NV4097_SET_CONTEXT_DMA_ZETA) { port_renderer_depth_dma(data);return 0; }')
+    text = text.replace(anchor, '#include "renderer/diagnostics/shadow_raster.h"\n' + anchor +
+                        '\n    if(method==NV4097_SET_CONTEXT_DMA_ZETA) { port_renderer_depth_dma(data);return 0; }')
+    begin_primitive = '    if (method == NV4097_SET_BEGIN_END) {'
+    unknown_method = '    /* Unrecognized method -- log in debug builds */'
+    if text.count(begin_primitive) != 1 or text.count(unknown_method) != 1:
+        raise ValueError('Pinned RSX raster observation points changed')
+    text = text.replace(begin_primitive, begin_primitive + '\n        if (data) port_observe_shadow_raster(state);')
+    text = text.replace(unknown_method, '    port_observe_shadow_method(method, data);\n' + unknown_method)
     anchor = 'void rsx_state_init(rsx_state* state)\n{'
     if text.count(anchor) != 1:
         raise ValueError('Pinned RSX state initialization changed')

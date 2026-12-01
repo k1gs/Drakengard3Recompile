@@ -72,7 +72,7 @@ int port_check_depth_surfaces_gpu(void)
         if(!port_renderer_guest_range_owned(key->address,1) || !port_renderer_guest_range_owned(last,1))goto cleanup;
     }
     list->lpVtbl->OMSetRenderTargets(list,0,NULL,FALSE,&va);
-    a.is_clear=1;a.clear_flags=3;
+    a.is_clear=1;a.clear_flags=3;a.clear_stencil_mask=0xff;
     a.rt_fmt=0x148;
     const u32 depth_a=0x563412;
     list->lpVtbl->ClearDepthStencilView(list,va,port_depth_clear_flags(&a),depth_a/16777215.0f,11,0,NULL);
@@ -126,6 +126,8 @@ int port_check_depth_surfaces_gpu(void)
     raw.tex[0].fmt = 0xb0;
     raw.tex[0].source_pitch = 32;
     raw.tex[0].mips = 1;
+    const u64 initial_depth_copies = port_depth_copy_counts[0];
+    const u64 initial_stencil_copies = port_depth_copy_counts[1];
     port_resolve_texture_unit(&raw, 0, 0);
     ID3D12Resource* raw_resource = raw.tex_resource[0];
     if (!raw_resource) goto cleanup;
@@ -162,6 +164,8 @@ int port_check_depth_surfaces_gpu(void)
     port_resolve_texture_unit(&raw16, 3, 0);
     if (!raw16.tex_resource[0]) goto cleanup;
     port_read_depth_sample(list, raw16.tex_resource[0], readback, scalar[3]);
+    if (port_depth_copy_counts[0] - initial_depth_copies != 3 ||
+        port_depth_copy_counts[1] != initial_stencil_copies) goto cleanup;
     list->lpVtbl->ClearDepthStencilView(list, va_again, D3D12_CLEAR_FLAG_DEPTH, depth_a / 16777215.0f, 0, 0, NULL);
     port_depth_note_write(&a);
     extern u8* vm_base;
@@ -187,6 +191,30 @@ int port_check_depth_surfaces_gpu(void)
             port_depth_note_write(&a);
         }
     }
+    // A scalar reader sees the same depth after a stencil-only clear. A packed
+    // reader has already taken the new stencil. Neither needs another copy.
+    port_resolve_texture_unit(&raw, 2, 0);
+    port_resolve_texture_unit(&sample, 2, 0);
+    if (port_depth_copy_counts[0] - initial_depth_copies != 4 ||
+        port_depth_copy_counts[1] - initial_stencil_copies != 2) goto cleanup;
+    PortDepthSurface* first_surface = &port_depth_surfaces[0];
+    const u64 latest_write = first_surface->generation;
+    D3D12DrawRecord read_only = a;
+    read_only.clear_stencil_mask = 0;
+    port_depth_note_write(&read_only);
+    read_only.is_clear = 0;
+    read_only.depth_key = 1;
+    read_only.stencil_key.enabled = 1;
+    read_only.stencil_key.masks = 0xffff;
+    read_only.stencil_key.front = read_only.stencil_key.back = 7; // ALWAYS, three KEEP ops
+    port_depth_note_write(&read_only);
+    if (first_surface->generation != latest_write) goto cleanup;
+    read_only.stencil_key.back |= 2u << 9; // REPLACE on a passing back face
+    port_depth_note_write(&read_only);
+    if (first_surface->stencil_generation <= latest_write || first_surface->depth_generation >= latest_write) goto cleanup;
+    fprintf(stderr, "[depth-test] ordered copies depth=%llu stencil=%llu\n",
+        (unsigned long long)(port_depth_copy_counts[0] - initial_depth_copies),
+        (unsigned long long)(port_depth_copy_counts[1] - initial_stencil_copies));
     a.clear_flags=0xF0;if(port_depth_clear_flags(&a))goto cleanup;
     for(unsigned i=0;i<3;i++) {
         D3D12_RESOURCE_BARRIER barrier={0};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;

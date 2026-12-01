@@ -1,20 +1,44 @@
-/* Snapshot the depth plane after its last ordered GPU writer. Packed views also
- * read stencil. The DSV remains available to the projection's own depth test. */
+/* Snapshot depth/stencil aspects after their last ordered GPU writer. Packed
+ * views require both aspects; scalar views require depth only. */
+static int port_stencil_face_keeps(u32 face)
+{
+    // The low three bits encode the comparison. KEEP is zero in each op field.
+    return (face >> 3) == 0;
+}
+
+static int port_depth_writer_writes_stencil(const D3D12DrawRecord* draw)
+{
+    if (draw->is_clear)
+        return (port_depth_clear_flags(draw) & D3D12_CLEAR_FLAG_STENCIL) != 0 &&
+               draw->clear_stencil_mask != 0;
+    if (!draw->stencil_key.enabled || !(draw->stencil_key.masks & 0xff00u)) return 0;
+    return !port_stencil_face_keeps(draw->stencil_key.front) ||
+           !port_stencil_face_keeps(draw->stencil_key.back);
+}
+
 static void port_depth_note_write(const D3D12DrawRecord* draw)
 {
     static u64 last_write;
-    const int writes = draw->is_clear ? port_depth_clear_flags(draw) != 0 :
-        (draw->depth_key & 3u) == 3u || (draw->stencil_key.enabled && (draw->stencil_key.masks & 0xff00u));
-    if (!draw->depth_required || !writes) return;
+    if (!draw->depth_required) return;
+    const int writes_depth = draw->is_clear ?
+        (port_depth_clear_flags(draw) & D3D12_CLEAR_FLAG_DEPTH) != 0 :
+        (draw->depth_key & 3u) == 3u;
+    const int writes_stencil = port_depth_writer_writes_stencil(draw);
+    if (!writes_depth && !writes_stencil) return;
     int slot = port_find_depth(port_depth_surfaces, port_depth_count, &draw->depth_surface);
     if (slot < 0) abort();
-    port_depth_surfaces[slot].generation = ++last_write;
-    port_depth_surfaces[slot].layout = (draw->rt_fmt >> 8) & 15u;
+    PortDepthSurface* surface = &port_depth_surfaces[slot];
+    surface->generation = ++last_write;
+    if (writes_depth) surface->depth_generation = last_write;
+    if (writes_stencil) surface->stencil_generation = last_write;
+    surface->layout = (draw->rt_fmt >> 8) & 15u;
 }
 
-static void port_copy_depth_planes(PortDepthSurface* surface)
+static void port_copy_depth_planes(PortDepthSurface* surface, int packed)
 {
-    if (surface->plane_generation == surface->generation) return;
+    const int copy_depth = surface->plane_depth_generation != surface->depth_generation;
+    const int copy_stencil = packed && surface->plane_stencil_generation != surface->stencil_generation;
+    if (!copy_depth && !copy_stencil) return;
     ID3D12Device* device = s_d3d.device;
     ID3D12GraphicsCommandList* list = s_d3d.cmd_list;
     const UINT count = surface->key.format == 2 ? 2 : 1;
@@ -33,6 +57,7 @@ static void port_copy_depth_planes(PortDepthSurface* surface)
     port_rt_buffer_state(surface->plane_buffer, &buffer_state, D3D12_RESOURCE_STATE_COPY_DEST);
     // D3D12 requires a full-subresource copy from a depth/stencil attachment.
     for (UINT i = 0; i < count; ++i) {
+        if ((i == 0 && !copy_depth) || (i == 1 && !copy_stencil)) continue;
         D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
         src.pResource = surface->resource;
         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -44,7 +69,14 @@ static void port_copy_depth_planes(PortDepthSurface* surface)
     }
     port_rt_buffer_state(surface->resource, &depth_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     port_rt_buffer_state(surface->plane_buffer, &buffer_state, D3D12_RESOURCE_STATE_COMMON);
-    surface->plane_generation = surface->generation;
+    if (copy_depth) {
+        surface->plane_depth_generation = surface->depth_generation;
+        ++port_depth_copy_counts[0];
+    }
+    if (copy_stencil && count > 1) {
+        surface->plane_stencil_generation = surface->stencil_generation;
+        ++port_depth_copy_counts[1];
+    }
 }
 
 static ID3D12Resource* port_sample_depth_view(PortDepthSurface* surface, unsigned unit, int packed,
@@ -52,8 +84,9 @@ static ID3D12Resource* port_sample_depth_view(PortDepthSurface* surface, unsigne
 {
     // Two units in one draw can read different rectangles of the same producer.
     PortDepthSnapshot* view = &surface->views[unit][packed];
+    const u64 generation = packed ? surface->generation : surface->depth_generation;
     const int resize = !view->texture || view->width != width || view->height != height;
-    if (!resize && view->generation == surface->generation && view->x == x && view->y == y)
+    if (!resize && view->generation == generation && view->x == x && view->y == y)
         return view->texture;
 
     const DXGI_FORMAT format = packed ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R32_FLOAT;
@@ -78,7 +111,7 @@ static ID3D12Resource* port_sample_depth_view(PortDepthSurface* surface, unsigne
         view->pixels = port_rt_buffer((u64)pitch * height, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, 1);
     }
 
-    port_copy_depth_planes(surface);
+    port_copy_depth_planes(surface, packed);
     const u32 bpp = surface->key.format == 1 ? 2u : 4u;
     const u32 depth_pitch = surface->planes[0].Footprint.RowPitch;
     const u32 stencil_pitch = surface->planes[1].Footprint.RowPitch;
@@ -108,7 +141,7 @@ static ID3D12Resource* port_sample_depth_view(PortDepthSurface* surface, unsigne
     view->height = height;
     view->x = x;
     view->y = y;
-    view->generation = surface->generation;
+    view->generation = generation;
     return view->texture;
 }
 
@@ -146,6 +179,9 @@ static void port_trace_depth_view(const D3D12DrawRecord* draw, u32 index, unsign
         draw->tex[unit].sampler_address >> 28, draw->tex[unit].sampler_filter, source ? source->key.address : 0,
         source ? source->key.width : 0, source ? source->key.height : 0, source ? source->layout : 0,
         source ? (unsigned long long)source->generation : 0, status, (void*)bound);
+    fprintf(stderr, "[shadow-copy-counts] depth=%llu stencil=%llu\n",
+        (unsigned long long)port_depth_copy_counts[0],
+        (unsigned long long)port_depth_copy_counts[1]);
 }
 
 static ID3D12Resource* port_depth_texture_alias(const D3D12DrawRecord* draw, u32 index, unsigned unit)
