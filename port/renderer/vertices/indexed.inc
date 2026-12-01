@@ -409,8 +409,12 @@ static u32 port_index_vertices(const rsx_state* state, u32 first, u32 count,
 
 /* The FIFO recorder owns one unfinished triangle list. Absolute R32 indices
  * can address a previous packet only while both belong to the same VB view. */
+#include "renderer/vertices/float3.inc"
+
 typedef struct {
     PortIndexedVertices cache;
+    PortFloat3Cache float3;
+    int float3_attribute;
     rsx_vertex_attrib attributes[16];
     float immediate[16][4];
     const rsx_state* state;
@@ -422,7 +426,7 @@ typedef struct {
 } PortVertexPacketStream;
 static PortVertexPacketStream port_packet_stream;
 static struct {
-    u64 packets, continued;
+    u64 packets, continued, float3_refs;
 } port_packet_stats;
 
 static int port_continue_vertex_packet(const PortVertexPacketStream* stream, const rsx_state* state,
@@ -459,6 +463,8 @@ static u32 port_index_draw_packet(const rsx_state* state, u32 first, u32 count,
     if (!carry) {
         port_setup_indexed_vertices(cache, state, inputs);
         cache->stride_slots = stride;
+        stream->float3_attribute = port_single_float3_attribute(state, inputs);
+        stream->float3.valid = 0;
         stream->state = state;
         stream->memory = vm_base;
         stream->local_base = local_base;
@@ -483,6 +489,11 @@ static u32 port_index_draw_packet(const rsx_state* state, u32 first, u32 count,
     u32 written = 0;
     if (port_sample_packet_vertices) {
         written = port_probe_vertex_packet(cache, state, first, count, vertices, packet_indices, base, local, width, carry);
+    } else if (stream->float3_attribute >= 0) {
+        written = port_upload_float3_packet(&stream->float3, state, (unsigned)stream->float3_attribute,
+                                            stride, local_base, local, width, first, count, vertices, base,
+                                            packet_indices);
+        port_packet_stats.float3_refs += count;
     } else {
         u32 touched = 0;
         for (u32 k = 0; k < count; ++k) {

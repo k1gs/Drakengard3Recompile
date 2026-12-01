@@ -137,6 +137,57 @@ static int port_check_index_upload_mid_draw(rsx_state* state)
            !memcmp(uploads, guard, sizeof(guard)) && !memcmp(uploads + 5 * 16, guard, sizeof(guard));
 }
 
+/* The same index can acquire new bytes after a MAIN remap. Earlier indices
+ * must still address their original ATTR5, including its immediate W lane. */
+static int port_check_float3_packet_upload(rsx_state* state)
+{
+    enum { slot = 5, stride = slot + 1, base = 65539, count = 6 };
+    const u32 io = 0x03600000u, page = 0x100000u, ea_a = 0x2a000000u, ea_b = 0x2b000000u;
+    const u8 guests[count] = {3, 3, 35, 3, 3, 3};
+    const u32 expected_indices[count] = {base, base, base + 1, base + 2, base + 4, base + 4};
+    PortVertexInputs inputs = {0};
+    inputs.lanes[slot] = 15;
+    port_finish_vertex_inputs(&inputs);
+    memset(state->vertex_attribs, 0, sizeof(state->vertex_attribs));
+    rsx_vertex_attrib* attr = &state->vertex_attribs[slot];
+    attr->enabled = 1;
+    attr->type = 2;
+    attr->size = 3;
+    attr->stride = 12;
+    attr->offset = 0x80000000u | (io + 1);
+    const u32 negative_zero = 0x80000000u;
+    memcpy(&state->vertex_data4f[slot][3], &negative_zero, sizeof(negative_zero));
+    state->index_array_offset = 0x9000;
+    state->index_array_dma = 0;
+    u8* index_bytes = vm_base + cellGcmResolveLocated(1, state->index_array_offset);
+    for (unsigned k = 0; k < count; ++k) {
+        memset(index_bytes + k * 4, 0, 3);
+        index_bytes[k * 4 + 3] = guests[k];
+    }
+    if (cellGcmMapEaIoAddress(ea_a, io, page)) return 0;
+    for (unsigned k = 0; k < 36 * 12; ++k) {
+        vm_base[ea_a + 1 + k] = (u8)(k * 13);
+        vm_base[ea_b + 1 + k] = (u8)(k * 17 + 5);
+    }
+    VPSlot vertices[count * stride], expected[count * stride], scalar[16];
+    u32 indices[count];
+    memset(vertices, 0xa6, sizeof(vertices));
+    memset(expected, 0xa6, sizeof(expected));
+    u32 written = port_index_draw_packet(state, 0, 4, vertices, indices, base, &inputs, stride, 0);
+    int ok = written == 3 && port_packet_stream.float3_attribute == slot;
+    for (unsigned k = 0; k < 4; ++k) {
+        read_vp_vertex(state, guests[k], scalar);
+        expected[(expected_indices[k] - base) * stride + slot] = scalar[slot];
+    }
+    if (cellGcmUnmapIoAddress(io) || cellGcmMapEaIoAddress(ea_b, io, page)) return 0;
+    written = port_index_draw_packet(state, 4, 2, vertices + 4 * stride, indices + 4, base + 4, &inputs, stride, 1);
+    read_vp_vertex(state, guests[4], scalar);
+    expected[4 * stride + slot] = scalar[slot];
+    port_packet_stream.state = NULL;
+    return !cellGcmUnmapIoAddress(io) && ok && written == 1 &&
+           !memcmp(indices, expected_indices, sizeof(indices)) && !memcmp(vertices, expected, sizeof(vertices));
+}
+
 static int port_check_index_locations(rsx_state* state)
 {
     const u32 io = 0x03200000, page = 0x100000;
@@ -450,6 +501,7 @@ int port_check_indexed_vertices(void)
     fresh = fresh && memcmp(expected, after, sizeof(after)) == 0;
     int interleaved = port_check_interleaved_vertices(state);
     int upload_mid_draw = port_check_index_upload_mid_draw(state);
+    int float3_packet = port_check_float3_packet_upload(state);
     int remap = port_check_vertex_remap(state);
     int wrap = port_check_local_vertex_wrap(state);
     int locations = port_check_index_locations(state);
@@ -459,12 +511,13 @@ int port_check_indexed_vertices(void)
     free(state);
 
     int decoders = port_check_vertex_decoders();
-    int ok = short_ok && wide_ok && changed && fresh && interleaved && upload_mid_draw &&
+    int ok = short_ok && wide_ok && changed && fresh && interleaved && upload_mid_draw && float3_packet &&
              remap && wrap && locations && decoders && filtered && snapshots && packet_contract;
     fprintf(stderr, "[compat-check] indexed vertices: BE16=%d BE32=%d in-draw write=%d "
                     "new draw=%d interleaved=%d MAIN remap=%d LOCAL wrap=%d index locations=%d guarded decode=%d snapshot=%d %s\n",
             short_ok, wide_ok, changed, fresh, interleaved, remap, wrap, locations, decoders, snapshots, ok ? "PASS" : "FAIL");
     fprintf(stderr, "[compat-check] indexed upload mid-draw: %s\n", upload_mid_draw ? "PASS" : "FAIL");
+    fprintf(stderr, "[compat-check] single FLOAT3 packet remap/poison: %s\n", float3_packet ? "PASS" : "FAIL");
     fprintf(stderr, "[compat-check] filtered vertices live bytes and immediate lanes: %s\n", filtered ? "PASS" : "FAIL");
     fprintf(stderr, "[compat-check] indexed packet continuation contract: %s\n", packet_contract ? "PASS" : "FAIL");
     return ok ? 0 : 1;

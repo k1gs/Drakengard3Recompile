@@ -124,8 +124,8 @@ static u32 port_probe_vertex_packet(PortIndexedVertices* cache, const rsx_state*
 
 static int port_finish_packet_window(int clean)
 {
-    fprintf(stderr, "[vertex-packets] packets=%llu continued=%llu\n",
-            port_packet_stats.packets, port_packet_stats.continued);
+    fprintf(stderr, "[vertex-packets] packets=%llu continued=%llu float3_refs=%llu\n",
+            port_packet_stats.packets, port_packet_stats.continued, port_packet_stats.float3_refs);
     memset(&port_packet_stats, 0, sizeof(port_packet_stats));
     if (!port_sample_packet_vertices) return 0;
     const char* tag = clean ? "vertex-packet-profile" : "vertex-packet-profile-discarded";
