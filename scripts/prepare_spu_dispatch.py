@@ -1,5 +1,6 @@
 """Make unresolved SPU dispatch and interpreter gaps fail with a local LS capture."""
 import re
+from textwrap import indent
 
 from compat_source import resolve_local_includes
 
@@ -8,6 +9,27 @@ def replace_once(text, old, new):
     if text.count(old) != 1:
         raise ValueError('Pinned SPU dispatch source changed: ' + old[:80])
     return text.replace(old, new)
+
+
+def specialize_interpreter_tracing(text):
+    """Select tracing once per interpreter entry. Both loops execute the same SDK step."""
+    ring = '    uint32_t ring[64]; int rc=0, rn=0;\n'
+    begin = text.index(ring) + len(ring)
+    end = text.index('\n}\n\nvoid spu_dispatch(', begin)
+    loop = text[begin:end]
+    # Remove only these complete, optional SDK trace statements. Any other
+    # instruction accounting, host service or rejoin check stays in both loops.
+    plain = loop
+    block_end = '\n        }\n'
+    for opening in ('if (_g1>0) {', '{ static _Thread_local unsigned samples;',
+                    'if (_tr>0 && _cap && steps == _cap) {'):
+        start = plain.index('\n        ' + opening + '\n') + 1
+        stop = plain.index(block_end, start) + len(block_end)
+        plain = plain[:start] + plain[stop:]
+    plain = replace_once(plain, '        if (_tr>0) { ring[rc&63]=ctx->pc; rc++; if(rn<64)rn++; }\n', '')
+    plain = re.sub(r'^        /\* SPU_STEPCAP=N:.*?\*/\n', '', plain, count=1, flags=re.M | re.S)
+    select = '    if (_tr <= 0 && _g1 <= 0 && !profile_enabled) {\n'
+    return text[:begin] + select + indent(plain, '    ') + '\n    }\n' + loop + text[end:]
 
 
 def specialize_interpreter_operands(text):
@@ -213,6 +235,9 @@ static inline int spu_step(spu_context* ctx)''')
             text = specialize_interpreter_operands(text)
             text = replace_once(text, '    uint32_t ring[64]; int rc=0, rn=0;',
                                 '    port_begin_decode();\n'
+                                '    static _Thread_local int profile_enabled = -1;\n'
+                                '    if (profile_enabled < 0)\n'
+                                '        profile_enabled = getenv("PORT_SPU_PROFILE") != NULL;\n'
                                 '    uint32_t ring[64]; int rc=0, rn=0;')
             text = replace_once(text, 'DSTC = spu_shufb(A,B,T);',
                                 'DSTC = port_spu_shuffle(A, B, T);')
@@ -233,9 +258,8 @@ static inline int spu_step(spu_context* ctx)''')
       }
     }''')
             text = replace_once(text, '        steps++;', r'''        steps++;
-        { static int profile=-1;static _Thread_local unsigned samples;
-          if(profile<0) profile=getenv("PORT_SPU_PROFILE")!=NULL;
-          if(profile && !(steps&65535u) && samples<16) {
+        { static _Thread_local unsigned samples;
+          if(profile_enabled && !(steps&65535u) && samples<16) {
               fprintf(stderr,"[spu-perf] image=%d entry=%05X pc=%05X steps=%llu\n",ctx->image_id,start_lsa,ctx->pc,(unsigned long long)steps);
               if(!samples) {
                   char path[128];snprintf(path,sizeof(path),"interp-%p-image%d-entry%05X.bin",(void*)ctx,ctx->image_id,start_lsa);
@@ -248,6 +272,7 @@ static inline int spu_step(spu_context* ctx)''')
             text = replace_once(text, old, old.replace('return 1;', 'port_spu_branch_missing(ctx); return 1;'))
             old = '        ctx->pc = pc; ctx->status = SPU_STATUS_STOPPED_BY_HALT; return 1;'
             text = replace_once(text, old, '        ctx->pc = pc; port_spu_branch_missing(ctx); return 1;')
+            text = specialize_interpreter_tracing(text)
         if name == 'spu_channels':
             hook = '    spu_lifted_fn dsp=(spu_lifted_fn)port_msdsp_lookup(ctx,lsa);'
             text = replace_once(text, hook, '    if (!port_pc_may_be_registered(lsa)) return NULL;\n' + hook)
