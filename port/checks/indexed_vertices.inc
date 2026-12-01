@@ -452,6 +452,8 @@ static int port_check_index_draw_packet_contract(rsx_state* state)
     return 1;
 }
 
+#include "checks/packed_vertices.inc"
+
 int port_check_indexed_vertices(void)
 {
     rsx_state* state = (rsx_state*)calloc(1, sizeof(*state));
@@ -508,11 +510,12 @@ int port_check_indexed_vertices(void)
     int filtered = port_check_filtered_vertex_inputs(state);
     int snapshots = port_check_snapshot_vertex_bytes();
     int packet_contract = port_check_index_draw_packet_contract(state);
+    int packed = port_check_packed_vertex_stream(state);
     free(state);
 
     int decoders = port_check_vertex_decoders();
     int ok = short_ok && wide_ok && changed && fresh && interleaved && upload_mid_draw && float3_packet &&
-             remap && wrap && locations && decoders && filtered && snapshots && packet_contract;
+             remap && wrap && locations && decoders && filtered && snapshots && packet_contract && packed;
     fprintf(stderr, "[compat-check] indexed vertices: BE16=%d BE32=%d in-draw write=%d "
                     "new draw=%d interleaved=%d MAIN remap=%d LOCAL wrap=%d index locations=%d guarded decode=%d snapshot=%d %s\n",
             short_ok, wide_ok, changed, fresh, interleaved, remap, wrap, locations, decoders, snapshots, ok ? "PASS" : "FAIL");
@@ -520,6 +523,7 @@ int port_check_indexed_vertices(void)
     fprintf(stderr, "[compat-check] single FLOAT3 packet remap/poison: %s\n", float3_packet ? "PASS" : "FAIL");
     fprintf(stderr, "[compat-check] filtered vertices live bytes and immediate lanes: %s\n", filtered ? "PASS" : "FAIL");
     fprintf(stderr, "[compat-check] indexed packet continuation contract: %s\n", packet_contract ? "PASS" : "FAIL");
+    fprintf(stderr, "[compat-check] packed vertex IO boundary and remap: %s\n", packed ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 
