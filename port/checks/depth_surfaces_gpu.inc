@@ -3,6 +3,8 @@
  * copies each complete depth/stencil plane as required by CopyTextureRegion:
  * https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-copytextureregion */
 static void port_depth_note_write(const D3D12DrawRecord* dr);
+static void port_finish_packed_views(D3D12DrawRecord* draw);
+static int port_packed_reads_stencil(const D3D12DrawRecord* draw, unsigned unit);
 static void port_resolve_texture_unit(D3D12DrawRecord* dr,u32 draw,int unit);
 static void port_rt_storage_release(void);
 static void port_rt_buffer_state(ID3D12Resource*,D3D12_RESOURCE_STATES*,D3D12_RESOURCE_STATES);
@@ -173,7 +175,23 @@ int port_check_depth_surfaces_gpu(void)
     sample.tex[0].set=1;sample.tex[0].off=a.depth_surface.address;
     sample.tex[0].w=sample.tex[0].h=8;sample.tex[0].fmt=0xA5;
     sample.tex[0].source_pitch=32;sample.tex[0].mips=1;sample.tex[0].ctrl1=0xAAE4;
+    const u64 first_pack = port_depth_packed_dispatch_count;
     for(unsigned i=0;i<2;i++) {
+        if (i == 1) {
+            // The combat projection reads RGB. The combat crossbar puts
+            // stencil in A, while the default crossbar puts it in B.
+            sample.unused_texture_channels = 8;
+            if (!port_packed_reads_stencil(&sample, 0)) goto cleanup;
+            sample.tex[0].ctrl1 = 0xAA93;
+            if (port_packed_reads_stencil(&sample, 0)) goto cleanup;
+            port_resolve_texture_unit(&sample, i, 0);
+            if (port_depth_packed_dispatch_count != first_pack + 1 ||
+                !sample.deferred_stencil[0]) goto cleanup;
+            // A final shader with live alpha must see the newer stencil.
+            port_finish_packed_views(&sample);
+            if (port_depth_packed_dispatch_count != first_pack + 2) goto cleanup;
+            sample.unused_texture_channels = 0;
+        }
         port_resolve_texture_unit(&sample,i,0);
         ID3D12Resource* view=sample.tex_resource[0];
         if(!view || view!=port_depth_surfaces[0].views[0][1].texture)goto cleanup;

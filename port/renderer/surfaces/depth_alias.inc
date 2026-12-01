@@ -1,5 +1,18 @@
-/* Snapshot depth/stencil aspects after their last ordered GPU writer. Packed
- * views require both aspects; scalar views require depth only. */
+/* Packed views contain both aspects. A stencil-only update can wait until
+ * the draw actually samples a channel backed by the stencil byte. */
+static unsigned port_draw_sample_channels(const D3D12DrawRecord* draw, unsigned unit);
+
+static int port_packed_reads_stencil(const D3D12DrawRecord* draw, unsigned unit)
+{
+    const unsigned channels = port_draw_sample_channels(draw, unit) & 15u;
+    const unsigned mapping = rsx_remap_to_d3d(draw->tex[unit].ctrl1, 0x85);
+    unsigned stencil_channels = 0;
+    for (unsigned channel = 0; channel < 4; ++channel)
+        if (((mapping >> (channel * 3)) & 7u) == 2u)
+            stencil_channels |= 1u << channel;
+    return (channels & stencil_channels) != 0;
+}
+
 static int port_stencil_face_keeps(u32 face)
 {
     // The low three bits encode the comparison. KEEP is zero in each op field.
@@ -80,13 +93,16 @@ static void port_copy_depth_planes(PortDepthSurface* surface, int packed)
 }
 
 static ID3D12Resource* port_sample_depth_view(PortDepthSurface* surface, unsigned unit, int packed,
-                                               u32 x, u32 y, u32 width, u32 height)
+                                               int needs_stencil, u32 x, u32 y, u32 width, u32 height)
 {
     // Two units in one draw can read different rectangles of the same producer.
     PortDepthSnapshot* view = &surface->views[unit][packed];
-    const u64 generation = packed ? surface->generation : surface->depth_generation;
+    const u64 depth_generation = surface->depth_generation;
+    const u64 stencil_generation = surface->stencil_generation;
     const int resize = !view->texture || view->width != width || view->height != height;
-    if (!resize && view->generation == generation && view->x == x && view->y == y)
+    const int current = view->depth_generation == depth_generation &&
+        (!packed || !needs_stencil || view->stencil_generation == stencil_generation);
+    if (!resize && current && view->x == x && view->y == y)
         return view->texture;
 
     const DXGI_FORMAT format = packed ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R32_FLOAT;
@@ -141,8 +157,30 @@ static ID3D12Resource* port_sample_depth_view(PortDepthSurface* surface, unsigne
     view->height = height;
     view->x = x;
     view->y = y;
-    view->generation = generation;
+    view->depth_generation = depth_generation;
+    view->stencil_generation = stencil_generation;
+    if (packed) ++port_depth_packed_dispatch_count;
     return view->texture;
+}
+
+/* A depth prepass may resolve the alias before the final PSO proves that the
+ * shader consumes memory component 2.  The caller records the owning surface
+ * as index+1; refresh only those existing packed views, preserving their
+ * texture identity and rectangle. */
+static void port_finish_packed_views(D3D12DrawRecord* draw)
+{
+    for (unsigned unit = 0; unit < PORT_TEXTURE_UNITS; ++unit) {
+        const u32 marker = draw->deferred_stencil[unit];
+        if (!marker) continue;
+        draw->deferred_stencil[unit] = 0;
+        const unsigned index = marker - 1u;
+        if (index >= port_depth_count) abort();
+        PortDepthSurface* surface = &port_depth_surfaces[index];
+        PortDepthSnapshot* view = &surface->views[unit][1];
+        if (!view->texture || view->texture != draw->tex_resource[unit]) abort();
+        (void)port_sample_depth_view(surface, unit, 1, 1, view->x, view->y,
+                                     view->width, view->height);
+    }
 }
 
 static void port_trace_depth_view(const D3D12DrawRecord* draw, u32 index, unsigned unit,
@@ -182,9 +220,11 @@ static void port_trace_depth_view(const D3D12DrawRecord* draw, u32 index, unsign
     fprintf(stderr, "[shadow-copy-counts] depth=%llu stencil=%llu\n",
         (unsigned long long)port_depth_copy_counts[0],
         (unsigned long long)port_depth_copy_counts[1]);
+    fprintf(stderr, "[shadow-dispatch-count] packed=%llu\n",
+        (unsigned long long)port_depth_packed_dispatch_count);
 }
 
-static ID3D12Resource* port_depth_texture_alias(const D3D12DrawRecord* draw, u32 index, unsigned unit)
+static ID3D12Resource* port_depth_texture_alias(D3D12DrawRecord* draw, u32 index, unsigned unit)
 {
     const u32 fmt = draw->tex[unit].fmt;
     const u32 base = fmt & 0x9fu;
@@ -231,7 +271,12 @@ static ID3D12Resource* port_depth_texture_alias(const D3D12DrawRecord* draw, u32
             }
         }
     }
-    ID3D12Resource* view = rejection ? NULL : port_sample_depth_view(source, unit, packed, x, y, w, h);
+    const int needs_stencil = packed && port_packed_reads_stencil(draw, unit);
+    ID3D12Resource* view = rejection ? NULL :
+        port_sample_depth_view(source, unit, packed, needs_stencil, x, y, w, h);
+    if (view && packed && !needs_stencil &&
+        source->views[unit][1].stencil_generation != source->stencil_generation)
+        draw->deferred_stencil[unit] = (u32)(source - port_depth_surfaces) + 1;
     port_trace_depth_view(draw, index, unit, source, rejection ? rejection : "bound", view);
     return view;
 }

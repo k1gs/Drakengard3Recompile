@@ -44,6 +44,7 @@ int port_fp_decompile_texture_layout(const u8* code, u32 size, u32 ctrl, u32 lay
 
 
 def renderer(text):
+    text = packed_sample_channels(text)
     # The legacy recorder ignores new formats, leaving the previous texture on
     # this unit. Accept depth here so the draw sees its real address and state.
     hook = '         base_fmt == 0x8B /* G8B8:'
@@ -80,3 +81,57 @@ def renderer(text):
         _Static_assert(VP_FPCB_STRIDE >= (7 + PORT_FP_CONSTANT_CAPACITY) * 16,
                        "shadow sampler state must fit the recorded draw");
         port_write_shadow_state(dr, (char*)ts + gamma_offset + 16);''')
+
+
+def packed_sample_channels(text):
+    text = replace_once(text, '    u32 texture_samples;', '''    u32 texture_samples;
+    u64 unused_texture_channels;
+    u32 deferred_stencil[PORT_TEXTURE_UNITS];''')
+    text = replace_once(text, '    u32 sample_mask;\n} VPFPEntry;',
+                        '    u32 sample_mask;\n    u64 unused_channels;\n} VPFPEntry;')
+    text = replace_once(text, 'static u32 port_active_fp_samples;', '''static u32 port_active_fp_samples;
+static u64 port_active_unused_channels;
+#include "renderer/shaders/sample_channels.h"
+
+static unsigned port_draw_sample_channels(const D3D12DrawRecord* draw, unsigned unit)
+{
+    return 15u & ~(unsigned)(draw->unused_texture_channels >> (unit * 4));
+}
+
+static u64 port_unused_packed_channels(const D3D12DrawRecord* draw, u32 layout, ID3DBlob* shader)
+{
+    // Limit the cold-path disassembly to pipelines combining a shadow map
+    // and a packed surface. Every other shader retains all four channels.
+    if (!(layout >> 16)) return 0;
+    u64 unused = 0;
+    ID3DBlob* assembly = NULL;
+    for (unsigned unit = 0; unit < PORT_TEXTURE_UNITS; ++unit) {
+        if (!draw->tex[unit].set || (draw->tex[unit].fmt & 0xbfu) != 0xa5u) continue;
+        if (!assembly && FAILED(D3DDisassemble(shader->lpVtbl->GetBufferPointer(shader),
+                shader->lpVtbl->GetBufferSize(shader), 0, NULL, &assembly))) return 0;
+        const char* code = (const char*)assembly->lpVtbl->GetBufferPointer(assembly);
+        unused |= (u64)(15u ^ port_sampled_channels(code, unit)) << (unit * 4);
+    }
+    if (assembly) assembly->lpVtbl->Release(assembly);
+    return unused;
+}''')
+    text = replace_once(text, 'port_active_fp_samples=q->sample_mask;return q->pso;',
+                        'port_active_unused_channels=q->unused_channels;\n'
+                        '            port_active_fp_samples=q->sample_mask;return q->pso;')
+    text = replace_once(text, '    pb->lpVtbl->Release(pb);\n    if (FAILED(hr)) {\n        /* Capture the actual',
+                        '    u64 unused_channels = SUCCEEDED(hr) ? port_unused_packed_channels(dr, cube_mask, pb) : 0;\n'
+                        '    pb->lpVtbl->Release(pb);\n    if (FAILED(hr)) {\n        /* Capture the actual')
+    text = replace_once(text, '    port_active_fp_samples=port_fp_sample_mask(hlsl);',
+                        '    port_active_unused_channels=unused_channels;\n'
+                        '    s_d3d.vp_fp[s_d3d.vp_fp_n].unused_channels=unused_channels;\n'
+                        '    port_active_fp_samples=port_fp_sample_mask(hlsl);')
+    text = replace_once(text, '        dr->texture_samples=port_texture_prepass_mask(texture_pso);',
+                        '        dr->unused_texture_channels=texture_pso ? port_active_unused_channels : 0;\n'
+                        '        memset(dr->deferred_stencil, 0, sizeof(dr->deferred_stencil));\n'
+                        '        dr->texture_samples=port_texture_prepass_mask(texture_pso);')
+    bind = '                s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list,dpso?dpso:vpso);'
+    return replace_once(text, bind, '''                // Mixed output formats or a legacy fallback can select a different
+                // pixel shader at submission. Publish any newly observable stencil.
+                if (dr->unused_texture_channels & ~(dpso ? port_active_unused_channels : 0ull))
+                    port_finish_packed_views(dr);
+''' + bind)

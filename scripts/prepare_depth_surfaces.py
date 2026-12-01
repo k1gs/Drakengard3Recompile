@@ -80,7 +80,7 @@ typedef struct {
     ID3D12Resource* texture;
     ID3D12Resource* pixels;
     u32 x, y, width, height;
-    u64 generation;
+    u64 depth_generation, stencil_generation;
 } PortDepthSnapshot;
 
 typedef struct {
@@ -98,6 +98,7 @@ typedef struct {
 static PortDepthSurface* port_depth_surfaces;
 static unsigned port_depth_count,port_depth_capacity;
 static u64 port_depth_copy_counts[2];
+static u64 port_depth_packed_dispatch_count;
 
 static int port_find_depth(const PortDepthSurface* surfaces,unsigned count,const PortDepthKey* key)
 {
