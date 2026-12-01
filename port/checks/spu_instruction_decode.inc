@@ -19,6 +19,31 @@ static int port_same_instruction(const spu_ins* expected, uint32_t word, uint32_
     }
 }
 
+static int port_check_byte_rotations_and_word_controls(void)
+{
+    u128 value;
+    for (unsigned byte = 0; byte < 16; ++byte)
+        value._u8[byte] = (uint8_t)(byte * 17);
+
+    for (uint32_t low = 0; low < 256; ++low) {
+        const uint32_t address = 0xffffff00u | low;
+        const u128 shift = spu_pref_u32(address);
+        u128 expected = spu_rotqby(value, shift);
+        u128 actual = port_spu_rotate_bytes(value, address);
+        if (memcmp(&actual, &expected, sizeof(actual))) return 0;
+        expected = spu_rotqbybi(value, shift);
+        actual = port_spu_rotate_bytes(value, address >> 3);
+        if (memcmp(&actual, &expected, sizeof(actual))) return 0;
+
+        for (int displacement = -64; displacement <= 63; ++displacement) {
+            expected = spu_cwd_pos((int)((address + (uint32_t)displacement) & 15u));
+            actual = port_spu_word_insert_control(address, displacement);
+            if (memcmp(&actual, &expected, sizeof(actual))) return 0;
+        }
+    }
+    return 1;
+}
+
 int port_check_spu_interpreter_cache(void)
 {
     static const uint32_t operands[] = {
@@ -56,6 +81,11 @@ int port_check_spu_interpreter_cache(void)
         u128 actual = port_spu_shuffle(a, b, control);
         if (memcmp(&expected, &actual, sizeof(actual))) return 1;
     }
+    if (!port_check_byte_rotations_and_word_controls()) {
+        fprintf(stderr, "[compat-check] SPU byte rotation or word insertion selector mismatch\n");
+        return 1;
+    }
+    fprintf(stderr, "[compat-check] SPU byte rotations and word insertion selectors PASS\n");
     fprintf(stderr, "[compat-check] SPU opcode and operands: %u word/PC comparisons, 4096 shuffle lanes PASS\n",
             comparisons);
     return 0;

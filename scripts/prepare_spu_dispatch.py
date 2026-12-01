@@ -194,6 +194,7 @@ static uint64_t spu_host_ns(void)
             # store and register state across consecutive guest instructions.
             text = replace_once(text, hook, '''#include "runtime/spu_opcode_table.inc"
 #include "runtime/spu_registry_bitmap.h"
+#include "runtime/spu_byte_ops.h"
 
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((always_inline))
@@ -202,6 +203,13 @@ static inline int spu_step(spu_context* ctx)''')
             lookup = '|| spu_lifted_lookup(ctx, ctx->pc)'
             text = replace_once(text, lookup,
                                 '|| (port_pc_may_be_registered(ctx->pc) && spu_lifted_lookup(ctx, ctx->pc))')
+            for original, optimized in (
+                ('spu_rotqby(A,B)', 'port_spu_rotate_bytes(A,B._u32[0])'),
+                ('spu_rotqbyi(A,I)', 'port_spu_rotate_bytes(A,I)'),
+                ('spu_rotqbybi(A,B)', 'port_spu_rotate_bytes(A,B._u32[0] >> 3)'),
+                ('spu_cwd(A,I)', 'port_spu_word_insert_control(A._u32[0],I)'),
+            ):
+                text = replace_once(text, original, optimized)
             text = specialize_interpreter_operands(text)
             text = replace_once(text, '    uint32_t ring[64]; int rc=0, rn=0;',
                                 '    port_begin_decode();\n'
