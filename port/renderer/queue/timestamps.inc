@@ -1,9 +1,11 @@
-/* Optional GPU timestamps for each render list. Only a completed queue ticket
- * permits reading its query pair or assigning its readback range again. */
+/* PORT_QUEUE_GPU_PROFILE=1 measures time between a render list's GPU timestamps.
+ * Mode 2 also correlates its first timestamp with the CPU call to Execute.
+ * Only a completed ticket permits reading or reusing the list's query pair. */
 #define PORT_QUEUE_GPU_TIMESTAMP_SLOTS 32u
 
 typedef struct PortQueueGpuTimestampSlot {
     u64 ticket;
+    u64 submitted_qpc;
     PortQueueCause cause;
     unsigned active;
     unsigned resolved;
@@ -15,10 +17,14 @@ static PortQueueGpuTimestampSlot port_queue_gpu_slots[PORT_QUEUE_GPU_TIMESTAMP_S
 static u64 port_queue_gpu_frequency;
 static unsigned port_queue_gpu_slot;
 static int port_queue_gpu_active_slot = -1;
+static int port_queue_gpu_recorded_slot = -1;
 static int port_queue_gpu_enabled = -1;
+static u64 port_queue_cpu_frequency;
 typedef struct PortQueueGpuCauseBucket {
     unsigned batches;
     double seconds;
+    unsigned calibrated_batches;
+    double submission_seconds;
 } PortQueueGpuCauseBucket;
 static PortQueueGpuCauseBucket port_queue_gpu_buckets[PORT_QUEUE_CAUSES];
 
@@ -27,6 +33,11 @@ static int port_queue_gpu_profile_enabled(void)
     if (port_queue_gpu_enabled < 0) {
         const char* e = getenv("PORT_QUEUE_GPU_PROFILE");
         port_queue_gpu_enabled = e && *e && strcmp(e, "0") != 0;
+        if (e && strcmp(e, "2") == 0) {
+            LARGE_INTEGER frequency;
+            if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0)
+                port_queue_cpu_frequency = (u64)frequency.QuadPart;
+        }
     }
     return port_queue_gpu_enabled;
 }
@@ -97,10 +108,17 @@ static int port_queue_gpu_profile_take_slot(void)
     return -1; /* Never stall merely to collect diagnostics. */
 }
 
+static double port_clock_difference(u64 a, u64 b, u64 frequency)
+{
+    return a >= b ? (double)(a - b) / frequency : -(double)(b - a) / frequency;
+}
+
 /* `completed` is a previously-read fence value; this function never waits. */
 static void port_queue_gpu_profile_collect(u64 completed)
 {
     if (!port_queue_gpu_profile_ready() || completed == UINT64_MAX) return;
+    u64 gpu_clock = 0, cpu_clock = 0;
+    int calibration_attempted = 0;
     for (unsigned i = 0; i < PORT_QUEUE_GPU_TIMESTAMP_SLOTS; ++i) {
         PortQueueGpuTimestampSlot* s = &port_queue_gpu_slots[i];
         if (!s->active || !s->resolved || !s->ticket || completed < s->ticket) continue;
@@ -115,6 +133,20 @@ static void port_queue_gpu_profile_collect(u64 completed)
             PortQueueGpuCauseBucket* bucket = &port_queue_gpu_buckets[s->cause];
             ++bucket->batches;
             bucket->seconds += (double)(b - a) / (double)port_queue_gpu_frequency;
+            if (s->submitted_qpc) {
+                if (!calibration_attempted) {
+                    calibration_attempted = 1;
+                    if (FAILED(s_d3d.cmd_queue->lpVtbl->GetClockCalibration(
+                            s_d3d.cmd_queue, &gpu_clock, &cpu_clock)))
+                        cpu_clock = 0;
+                }
+                if (cpu_clock) {
+                    ++bucket->calibrated_batches;
+                    bucket->submission_seconds +=
+                        port_clock_difference(cpu_clock, s->submitted_qpc, port_queue_cpu_frequency) +
+                        port_clock_difference(a, gpu_clock, port_queue_gpu_frequency);
+                }
+            }
         }
         D3D12_RANGE none = {0, 0};
         port_queue_gpu_readback->lpVtbl->Unmap(port_queue_gpu_readback, 0, &none);
@@ -133,6 +165,9 @@ static void port_queue_gpu_profile_emit(void)
         if (bucket->batches)
             fprintf(stderr, "[queue-gpu] cause=%s batches=%u gpu=%.6fs\n",
                     port_queue_cause_names[i], bucket->batches, bucket->seconds);
+        if (bucket->calibrated_batches)
+            fprintf(stderr, "[queue-start] cause=%s batches=%u submit_to_first_gpu=%.6fs\n",
+                    port_queue_cause_names[i], bucket->calibrated_batches, bucket->submission_seconds);
     }
     memset(port_queue_gpu_buckets, 0, sizeof(port_queue_gpu_buckets));
 }
@@ -149,6 +184,7 @@ static void port_queue_gpu_profile_submit(u64 ticket)
 
 static void port_queue_gpu_profile_begin(ID3D12GraphicsCommandList* list, PortQueueCause cause)
 {
+    port_queue_gpu_recorded_slot = -1;
     if (!port_queue_gpu_profile_ready() || !list) return;
     u64 completed = s_d3d.fence ? s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) : 0;
     if (completed == UINT64_MAX) return;
@@ -176,7 +212,19 @@ static void port_queue_gpu_profile_end(ID3D12GraphicsCommandList* list)
         D3D12_QUERY_TYPE_TIMESTAMP, (UINT)(i * 2u), 2u,
         port_queue_gpu_readback, (u64)i * 2u * sizeof(u64));
     s->resolved = 1;
+    if (port_queue_cpu_frequency) port_queue_gpu_recorded_slot = (int)i;
     port_queue_gpu_active_slot = -1;
+}
+
+/* Sample only the Execute that owns this resolved pair. Utility lists and
+ * subsequent fence signals can arrive at different points on the CPU clock. */
+static void port_queue_gpu_profile_execute(void)
+{
+    if (port_queue_gpu_recorded_slot < 0) return;
+    LARGE_INTEGER submitted;
+    if (QueryPerformanceCounter(&submitted))
+        port_queue_gpu_slots[port_queue_gpu_recorded_slot].submitted_qpc = (u64)submitted.QuadPart;
+    port_queue_gpu_recorded_slot = -1;
 }
 
 static void port_queue_gpu_profile_release(void)
@@ -194,4 +242,5 @@ static void port_queue_gpu_profile_release(void)
     memset(port_queue_gpu_slots, 0, sizeof(port_queue_gpu_slots));
     port_queue_gpu_slot = 0;
     port_queue_gpu_active_slot = -1;
+    port_queue_gpu_recorded_slot = -1;
 }

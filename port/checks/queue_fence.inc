@@ -7,12 +7,16 @@ int port_check_queue_fence_gpu(void)
     ID3D12GraphicsCommandList* list = NULL;
     ID3D12Fence* gate = NULL;
     D3D12_COMMAND_QUEUE_DESC queue_desc = {0};
-    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+    /* Direct queues support timestamp queries on every D3D12 device. The
+     * ordinary copy-queue contract still runs when profiling is disabled. */
+    int profile = port_queue_gpu_profile_enabled();
+    queue_desc.Type = profile ? D3D12_COMMAND_LIST_TYPE_DIRECT : D3D12_COMMAND_LIST_TYPE_COPY;
     port_rt_require(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
                                       (void**)&s_d3d.device));
     ID3D12Device* device = s_d3d.device;
     port_rt_require(device->lpVtbl->CreateCommandQueue(device, &queue_desc,
                     &IID_ID3D12CommandQueue, (void**)&s_d3d.cmd_queue));
+    if (profile) port_queue_gpu_profile_init();
     port_rt_require(device->lpVtbl->CreateCommandAllocator(device, queue_desc.Type,
                     &IID_ID3D12CommandAllocator, (void**)&allocator));
     port_rt_require(device->lpVtbl->CreateCommandList(device, 0, queue_desc.Type, allocator, NULL,
@@ -43,13 +47,21 @@ int port_check_queue_fence_gpu(void)
             port_rt_require(allocator->lpVtbl->Reset(allocator));
             port_rt_require(list->lpVtbl->Reset(list, allocator, NULL));
         }
+        if (profile) port_queue_gpu_profile_begin(list, PORT_QUEUE_OTHER);
         list->lpVtbl->CopyBufferRegion(list, readback, i * 4, upload, i * 4, 4);
+        if (profile) port_queue_gpu_profile_end(list);
         port_rt_require(list->lpVtbl->Close(list));
         port_rt_require(s_d3d.cmd_queue->lpVtbl->Wait(s_d3d.cmd_queue, gate, i + 1));
+        port_queue_gpu_profile_execute();
         port_execute_render_list(lists);
         tickets[i] = port_queue_cover_tail();
         passed &= port_queue_cover_tail() == tickets[i];
         passed &= s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) < tickets[i];
+        if (profile) {
+            port_queue_gpu_profile_collect(s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence));
+            passed &= port_queue_gpu_buckets[PORT_QUEUE_OTHER].batches == i;
+            if (port_queue_cpu_frequency) Sleep(12);
+        }
         port_rt_require(gate->lpVtbl->Signal(gate, i + 1));
         wait_for_gpu();
         passed &= s_d3d.fence_values[i] == tickets[i];
@@ -63,6 +75,20 @@ int port_check_queue_fence_gpu(void)
     wait_for_gpu();
     passed &= s_d3d.queue_ticket > tickets[1] && port_queue_stats.signals == 3;
     port_reuse_queue_ticket = 1;
+
+    if (profile) {
+        port_queue_gpu_profile_collect(s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence));
+        const PortQueueGpuCauseBucket* measured = &port_queue_gpu_buckets[PORT_QUEUE_OTHER];
+        passed &= measured->batches == 2;
+        if (port_queue_cpu_frequency) {
+            /* The direct queue cannot reach either first timestamp until the
+             * CPU opens its gate. Count each delayed list exactly once. */
+            passed &= measured->calibrated_batches == 2 && measured->submission_seconds >= 0.018;
+        } else {
+            passed &= measured->calibrated_batches == 0;
+        }
+        port_queue_gpu_profile_release();
+    }
 
     fprintf(stderr, "[compat-check] queue fence copies=2 tickets=%llu,%llu signals=%u reused=%u %s\n",
             (unsigned long long)tickets[0], (unsigned long long)tickets[1],

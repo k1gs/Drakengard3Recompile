@@ -18,6 +18,8 @@ def prepare(text):
            'port_queue_gpu_profile_begin(s_d3d.cmd_list, port_queue_cause);')
     append('    /* Close and execute */\n    port_zpass_resolve();',
            'port_queue_gpu_profile_end(s_d3d.cmd_list);')
+    append('    ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};',
+           'port_queue_gpu_profile_execute();')
     append('''void rsx_d3d12_backend_shutdown(void)
 {
     if (!s_d3d.initialized) return;
