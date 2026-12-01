@@ -12,6 +12,17 @@ def prepare(sdk, output):
     source = source.replace(mix, '#include "runtime/audio_ring_profile.h"\n' + mix)
     source = source.replace(slot, slot + '\n        port_audio_profile_ring((unsigned)p, port, block_idx);')
 
+    # Muting the device must keep its clock and all guest mixer work active.
+    start = '    s_wasapi_client->lpVtbl->Start(s_wasapi_client);'
+    flags = 'static UINT32               s_wasapi_buf_frames = 0;'
+    if source.count(start) != 1 or source.count(flags) != 1:
+        raise ValueError('Pinned WASAPI startup changed')
+    source = source.replace(flags, flags + '\nstatic DWORD s_wasapi_submit_flags;')
+    source = source.replace(start, '''    const char* silent = getenv("PORT_AUDIO_OUTPUT_SILENT");
+    s_wasapi_submit_flags = silent && strcmp(silent, "1") == 0 ? AUDCLNT_BUFFERFLAGS_SILENT : 0;
+    if (s_wasapi_submit_flags) fprintf(stderr, "[cellAudio] WASAPI output muted\\n");
+''' + start)
+
     # Expose the number of frames actually handed to the Windows device.
     wasapi = source.index('static void audio_backend_submit(const float* stereo_samples, u32 num_samples)\n'
                           '{\n    if (!s_wasapi_render) return;')
@@ -22,7 +33,7 @@ def prepare(sdk, output):
         ('if (!s_wasapi_render) return;', 'if (!s_wasapi_render) return 0;'),
         ('if (num_samples == 0) return;', 'if (num_samples == 0) return 0;'),
         ('        s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples, 0);\n    }',
-         '        hr = s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples, 0);\n'
+         '        hr = s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples, s_wasapi_submit_flags);\n'
          '        if (SUCCEEDED(hr)) return num_samples;\n    }\n    return 0;'),
     )
     for old, new in changes:
