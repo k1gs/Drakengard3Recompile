@@ -32,10 +32,10 @@ static int port_check_constant_stream_order(void)
     return s_fifo_getoff == end && vm_read32(GCM_CONTROL_GUEST_ADDR + 4) == end &&
            state->vertex_constants[7][0] == 1.0f && state->vertex_constants[8][0] == 2.0f &&
            state->vertex_constants[9][0] == 4.0f &&
-           !port_constant_room(crossing, fifo + crossing, end, 12) &&
-           !port_constant_room(0, fifo, 8, 12) &&
-           !port_constant_room(0, GCM_CONTROL_GUEST_ADDR, 12, 12) &&
-           !port_constant_room(0, 0xe0004000u, 12, 12);
+           !port_fifo_published_range(crossing, fifo + crossing, end, 12) &&
+           !port_fifo_published_range(0, fifo, 8, 12) &&
+           !port_fifo_published_range(0, GCM_CONTROL_GUEST_ADDR, 12, 12) &&
+           !port_fifo_published_range(0, 0xe0004000u, 12, 12);
 }
 
 static int port_check_constant_lanes(u32 load, u32 count, int initially_dirty)

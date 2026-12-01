@@ -60,13 +60,15 @@ void port_gcm_publish_zpass(u32 index, u32 samples)
     }
 }
 
-static int port_gcm_batch_reports_enabled(void)
+enum { PORT_REPORT_SYNC, PORT_REPORT_BATCH, PORT_REPORT_ADJACENT };
+
+static int port_gcm_report_mode(void)
 {
     static int enabled = -1;
     static int compare;
     if (enabled < 0) {
         const char *value = getenv("PORT_ZPASS_BATCH");
-        enabled = value && atoi(value) != 0;
+        enabled = value ? (atoi(value) != 0) : PORT_REPORT_ADJACENT;
         compare = getenv("PORT_ZPASS_COMPARE_TRIGGER") != NULL;
     }
     if (compare) {
@@ -108,7 +110,7 @@ static void port_gcm_finish_before(u32 header)
 /* These packets only set vertex inputs or issue independent indexed VP
  * draws in the same pass. Finish before any copy, semaphore, target change,
  * callback, control-flow instruction or unrecognised packet. */
-static int port_gcm_continues_reports(u32 header, u32 primitive)
+static int port_report_packet_supported(u32 header)
 {
     const u32 count = (header >> 18) & 0x7ffu;
     const u32 method = header & 0x1ffcu;
@@ -118,9 +120,7 @@ static int port_gcm_continues_reports(u32 header, u32 primitive)
     /* Non-incrementing packets repeat DRAW_INDEX_ARRAY for every argument.
      * An incrementing multiword packet also reaches different methods. */
     if (method == NV4097_DRAW_INDEX_ARRAY)
-        return (count == 1 || (type == 2 && port_zpass_multiword)) &&
-               primitive == RSX_PRIMITIVE_TRIANGLES &&
-               port_renderer_can_extend_zpass(count);
+        return count == 1 || (type == 2 && port_zpass_multiword);
     if (count == 2 && type == 0 && method == NV4097_SET_INDEX_ARRAY_ADDRESS)
         return 1;
     if (count != 1)
@@ -143,7 +143,63 @@ static int port_gcm_continues_reports(u32 header, u32 primitive)
     }
 }
 
-static void port_gcm_process_report(u32 method, u32 value, int single_fifo_method)
+static int port_gcm_continues_reports(u32 header, u32 primitive)
+{
+    if (!port_report_packet_supported(header)) return 0;
+    if ((header & 0x1ffcu) != NV4097_DRAW_INDEX_ARRAY) return 1;
+    return primitive == RSX_PRIMITIVE_TRIANGLES &&
+           port_renderer_can_extend_zpass((header >> 18) & 0x7ffu);
+}
+
+static u32 port_fifo_word_be(const u8 *data);
+static int port_fifo_published_range(u32 io, u32 ea, u32 put, u32 bytes);
+
+/* Inspect only fully published packets after the current report. A second
+ * result needs a new counter epoch and its own draw. The FIFO owner still
+ * rereads and executes every packet, including its normal capacity checks. */
+static int port_following_zpass_report(const u8 *bytes, u32 byte_count, u32 primitive)
+{
+    int cleared = 0, drawn = 0, enabled = 1;
+    while (byte_count >= 8) {
+        const u32 header = port_fifo_word_be(bytes);
+        const u32 length = 4 + 4 * ((header >> 18) & 0x7ffu);
+        if (length > byte_count || !port_report_packet_supported(header)) return 0;
+        const u32 value = port_fifo_word_be(bytes + 4);
+        switch (header & 0x1ffcu) {
+        case 0x17C8: /* CLEAR_REPORT_VALUE */
+            if (value & 1u) { cleared = 1; drawn = 0; }
+            break;
+        case 0x17CC: /* SET_ZPASS_PIXEL_COUNT_ENABLE */
+            enabled = value != 0;
+            break;
+        case NV4097_SET_BEGIN_END:
+            primitive = value;
+            break;
+        case NV4097_DRAW_INDEX_ARRAY:
+            if (!enabled || !cleared || primitive != RSX_PRIMITIVE_TRIANGLES) return 0;
+            drawn = 1;
+            break;
+        case 0x1800: /* GET_REPORT */
+            return drawn && (value >> 24) == 1 && value % PORT_REPORT_SIZE == 0 &&
+                   (value & 0xffffffu) < PORT_LOCAL_REPORT_COUNT * PORT_REPORT_SIZE;
+        }
+        bytes += length;
+        byte_count -= length;
+    }
+    return 0;
+}
+
+static int port_report_has_successor(u32 ea, u32 put, u32 primitive)
+{
+    const u32 io = s_fifo_getoff;
+    if (io >= put) return 0;
+    const u32 page_left = VM_PAGE_SIZE - ea % VM_PAGE_SIZE;
+    const u32 room = put - io < page_left ? put - io : page_left;
+    if (room <= 8 || !port_fifo_published_range(io, ea, put, room)) return 0;
+    return port_following_zpass_report(vm_base + ea + 8, room - 8, primitive);
+}
+
+static void port_gcm_process_report(u32 method, u32 value, u32 header_ea, u32 put, u32 primitive)
 {
     switch(method) {
     case 0x1A8:
@@ -167,9 +223,14 @@ static void port_gcm_process_report(u32 method, u32 value, int single_fifo_metho
     const int local_slot=port_report_context==PORT_LOCAL_REPORT_DMA &&
         offset%PORT_REPORT_SIZE==0 && index<PORT_LOCAL_REPORT_COUNT;
     u32 samples;
-    if (single_fifo_method && local_slot && type == 1 && port_gcm_batch_reports_enabled() &&
-        port_gcm_defer_report(index))
-        return;
+    if (header_ea && local_slot && type == 1) {
+        const int mode = port_gcm_report_mode();
+        const int adjacent = mode == PORT_REPORT_ADJACENT && port_report_has_successor(header_ea, put, primitive);
+        if ((mode == PORT_REPORT_BATCH || adjacent || port_zpass_report_count) && port_gcm_defer_report(index)) {
+            if (mode != PORT_REPORT_BATCH && !adjacent) port_gcm_finish_reports();
+            return;
+        }
+    }
     port_gcm_finish_reports();
     if(!local_slot || type!=1 || !port_renderer_zpass_read(&samples)) {
         if(local_slot)port_local_report_state[index]=(u16)(PORT_REPORT_UNSUPPORTED|type);
@@ -183,7 +244,7 @@ static void port_gcm_process_report(u32 method, u32 value, int single_fifo_metho
 
 void port_gcm_report_method(u32 method, u32 value)
 {
-    port_gcm_process_report(method, value, 0);
+    port_gcm_process_report(method, value, 0, 0, 0);
 }
 
 static void port_gcm_report_reset(void)

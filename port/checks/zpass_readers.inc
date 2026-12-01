@@ -101,6 +101,49 @@ static void port_observe_index_packet(void* context, u32 primitive, u32 first, u
     observed->triangles &= primitive == RSX_PRIMITIVE_TRIANGLES;
 }
 
+/* Change one guest word at a time and send the same bytes to the FIFO
+ * lookahead used by ordinary report dispatch. */
+static int port_check_adjacent_reports(u32 fifo)
+{
+    const u32 single = 1u << 18;
+    const u32 words[] = {
+        single | 0x17CC, 0,                         /* disable previous counter */
+        single | 0x17C8, 1,                         /* clear a new epoch */
+        single | 0x17CC, 1,
+        single | NV4097_SET_BEGIN_END, RSX_PRIMITIVE_TRIANGLES,
+        0x40081824u, 7, 9,                          /* two indexed draws */
+        single | NV4097_SET_BEGIN_END, 0,
+        single | 0x1800, (1u << 24) | ((PORT_LOCAL_REPORT_COUNT - 1) * PORT_REPORT_SIZE),
+    };
+    const struct { unsigned word; u32 value; } rejected[] = {
+        {3, 0},                                     /* no new counter */
+        {5, 0},                                     /* counter disabled for draw */
+        {7, RSX_PRIMITIVE_LINES},
+        {8, 0x00081824u},                           /* incrementing, not two draws */
+        {8, 0x20000020u},                           /* jump */
+        {8, single | 0x2184},                       /* NV0039 on subchannel 1 */
+        {8, single | 0x1D70},                       /* semaphore release */
+        {14, 2u << 24},                             /* other counter */
+        {14, (1u << 24) | 1},                       /* misaligned slot */
+        {14, (1u << 24) | (PORT_LOCAL_REPORT_COUNT * PORT_REPORT_SIZE)},
+    };
+    for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); ++i)
+        vm_write32(fifo + i * 4, words[i]);
+    const u8 *bytes = vm_base + fifo;
+    if (!port_following_zpass_report(bytes, sizeof(words), 0) ||
+        port_following_zpass_report(bytes, sizeof(words) - 1, 0))
+        return 0;
+    for (unsigned i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i) {
+        const unsigned word = rejected[i].word;
+        vm_write32(fifo + word * 4, rejected[i].value);
+        if (port_following_zpass_report(bytes, sizeof(words), 0))
+            return 0;
+        vm_write32(fifo + word * 4, words[word]);
+    }
+    /* A second GET in the same epoch cannot share a new measurement. */
+    return !port_following_zpass_report(bytes + sizeof(words) - 8, 8, 0);
+}
+
 int port_check_zpass_index_packet(void)
 {
     const u32 fifo = 0x40000000u;
@@ -130,8 +173,10 @@ int port_check_zpass_index_packet(void)
              observed.first[0] == 7 && observed.count[0] == 252 &&
              observed.first[1] == 259 && observed.count[1] == 36 &&
              observed.first[2] == 401 && observed.count[2] == 3;
-    fprintf(stderr, "[compat-check] indexed FIFO repeated and incrementing packets draws=%u %s\n",
-            observed.calls, ok ? "PASS" : "FAIL");
+    const int adjacent = port_check_adjacent_reports(fifo + 0x100);
+    ok &= adjacent;
+    fprintf(stderr, "[compat-check] indexed FIFO repeated and incrementing packets draws=%u adjacent=%d %s\n",
+            observed.calls, adjacent, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 

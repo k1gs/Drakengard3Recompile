@@ -257,7 +257,7 @@ static void port_fifo_wrap_reset(void) { memset(&port_fifo_wrap,0,sizeof(port_fi
          "        if (port_zpass_report_count && !port_gcm_continues_reports(w, s_state.primitive_type))\n"
          "            port_gcm_finish_before(w);\n"
          "        u32 type = w >> 29;"),
-        ("port_gcm_report_method(m, method_value);", "port_gcm_process_report(m, method_value, count == 1);"),
+        ("port_gcm_report_method(m, method_value);", "port_gcm_process_report(m, method_value, count == 1 ? ea : 0, put, s_state.primitive_type);"),
         ("    /* Walker watchdog.", "    port_gcm_finish_before(UINT32_MAX);\n\n    /* Walker watchdog."),
         ("    AcquireSRWLockExclusive(&s_gcm_fifo_lock);\n    gcm_rsx_process_fifo_unlocked();",
          "    PortFifoPhase previous = port_fifo_enter(PORT_FIFO_LOCK);\n"
