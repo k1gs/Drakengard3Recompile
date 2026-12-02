@@ -17,9 +17,14 @@ def prepare_semaphore_wait(text):
 
     replace('static u32 s_sema_offset = 0;', '''/* GET stays at the packet header while an argument is waiting. The FIFO
  * owner retains its method index so earlier arguments run exactly once. */
+static volatile LONG port_semaphore_wait_address;
 static u32 s_sema_resume_arg;
 static int s_sema_waiting;
 static u32 s_sema_offset = 0;''')
+    wait_function = 'void cellGcm_fifo_kick_wait(unsigned ms)'
+    replace(wait_function, '#include "rsx/fifo/semaphore_wake.inc"\n\n' + wait_function)
+    notification = '    if(!size || !s_gcm_kick_ev) return;'
+    replace(notification, '    port_signal_semaphore_store(ea, size);\n' + notification)
     # Recycling command storage does not reset the channel's registers.
     replace('static void port_fifo_wrap_reset(void);',
             'static void port_fifo_wrap_reset(void);\nstatic void port_sema_reset(void);')
@@ -27,6 +32,7 @@ static u32 s_sema_offset = 0;''')
     replace(anchor, anchor + '''
 static void port_sema_reset(void)
 {
+    InterlockedExchange(&port_semaphore_wait_address, 0);
     s_sema_offset = 0;
     s_sema_resume_arg = 0;
     s_sema_waiting = 0;
@@ -62,7 +68,7 @@ static void port_sema_reset(void)
                         port_renderer_submit_for(PORT_QUEUE_SEMAPHORE_6C);
                         vm_write32(address, value);
                     } else {
-                        const u32 observed = vm_read32(address);
+                        const u32 observed = port_read_semaphore_label(address, value);
                         if (observed != value) {
                             static unsigned waits_logged;
                             if (!s_sema_waiting && waits_logged < 12) {

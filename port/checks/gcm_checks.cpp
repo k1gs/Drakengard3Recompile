@@ -11,6 +11,8 @@ extern "C" uint32_t port_gcm_contract_get();
 extern "C" void port_gcm_contract_default_context(uint32_t);
 extern "C" int port_check_fifo_callback_recycle(uint32_t);
 extern "C" void cellGcm_rsx_process_fifo();
+extern "C" void vm_write8(uint64_t,uint8_t);
+extern "C" void vm_write16(uint64_t,uint16_t);
 extern "C" void vm_write32(uint64_t,uint32_t);
 extern "C" uint32_t vm_read32(uint64_t);
 extern "C" uint32_t ppu_hle_inject_base;
@@ -113,13 +115,44 @@ extern "C" int port_check_fifo_semaphore()
     vm_write32(label, 0);
     cellGcm_rsx_process_fifo();
     const bool held_first = port_gcm_contract_get() == 8 && vm_read32(label) == 0;
-    vm_write32(label, 0x1234);
+
+    // A parked ACQUIRE watches exactly the four-byte semaphore word. Drain
+    // setup noise, then require overlapping partial stores to wake the owner
+    // even when they leave a mismatched value; no wake is allowed for adjacent
+    // memory and no guest progress may happen until the owner walks again.
+    HANDLE wake = (HANDLE)cellGcm_fifo_kick_event();
+    auto drain_wake = [&]() {
+        while (WaitForSingleObject(wake, 0) == WAIT_OBJECT_0) {}
+    };
+    drain_wake();
+    vm_write8(label + 3, 0x99);
+    const bool wrong_byte_woke = WaitForSingleObject(wake, 0) == WAIT_OBJECT_0;
     cellGcm_rsx_process_fifo();
+    const bool wrong_byte_held = port_gcm_contract_get() == 8 && vm_read32(label) != 0x1234;
+    drain_wake();
+    vm_write16(label + 2, 0x1235);
+    const bool wrong_half_woke = WaitForSingleObject(wake, 0) == WAIT_OBJECT_0;
+    const bool wrong_half_held = port_gcm_contract_get() == 8 && vm_read32(label) != 0x1234;
+    drain_wake();
+    vm_write8(label + 4, 0xA5);
+    const bool adjacent_quiet = WaitForSingleObject(wake, 0) == WAIT_TIMEOUT;
+
+    drain_wake();
+    vm_write32(label, 0x1234);
+    const bool first_match_woke = WaitForSingleObject(wake, 0) == WAIT_OBJECT_0;
+    const bool first_match_held = port_gcm_contract_get() == 8 && vm_read32(label) == 0x1234;
     cellGcm_rsx_process_fifo();
     const bool held_second = port_gcm_contract_get() == 8 && vm_read32(label) == 0x1234;
+
+    drain_wake();
     vm_write32(label, 0x5678);
+    const bool second_match_woke = WaitForSingleObject(wake, 0) == WAIT_OBJECT_0;
+    const bool second_match_held = port_gcm_contract_get() == 8 && vm_read32(label) == 0x5678;
     cellGcm_rsx_process_fifo();
     const bool released = port_gcm_contract_get() == 28 && vm_read32(label) == 0xCAFE;
+    drain_wake();
+    vm_write32(label, 0xCAFE);
+    const bool disarmed_after_release = WaitForSingleObject(wake, 0) == WAIT_TIMEOUT;
 
     // OFFSET, ACQUIRE and RELEASE may also share an incrementing packet.
     vm_write32(fifo + 28, 0x000C0064);
@@ -134,10 +167,17 @@ extern "C" int port_check_fifo_semaphore()
     const bool finished = port_gcm_contract_get() == 44 && vm_read32(label) == 0xFACE;
 
     const bool user_command = check_user_command_wait();
-    const bool passed = held_first && held_second && released && held_packet && finished && user_command;
+    const bool wake_contract = wrong_byte_woke && wrong_byte_held && wrong_half_woke && wrong_half_held &&
+                               adjacent_quiet && first_match_woke && first_match_held && held_second &&
+                               second_match_woke && second_match_held && released && disarmed_after_release;
+    const bool passed = held_first && wake_contract && held_packet && finished && user_command;
     std::fprintf(stderr, "[compat-check] FIFO semaphore held-first=%d held-second=%d "
-                 "released=%d held-packet=%d finished=%d user-command=%d %s\n",
-                 held_first, held_second, released, held_packet, finished, user_command, passed ? "PASS" : "FAIL");
+                 "released=%d held-packet=%d finished=%d user-command=%d "
+                 "wake(byte=%d half=%d match=%d/%d adjacent=%d disarmed=%d) %s\n",
+                 held_first, held_second, released, held_packet, finished, user_command,
+                 wrong_byte_woke && wrong_byte_held, wrong_half_woke && wrong_half_held,
+                 first_match_woke && first_match_held, second_match_woke && second_match_held,
+                 adjacent_quiet, disarmed_after_release, passed ? "PASS" : "FAIL");
     return passed ? 0 : 1;
 }
 
