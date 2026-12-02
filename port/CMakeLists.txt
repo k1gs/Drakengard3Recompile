@@ -127,6 +127,7 @@ set(PORT_PREPARED_SOURCES
     ${PS3RECOMP_SCAFFOLD}
     "${CMAKE_CURRENT_BINARY_DIR}/edat_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/spu_workload_compat.c"
+    "${CMAKE_CURRENT_BINARY_DIR}/spurs_job_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/spu_channels_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/spu_interp_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/sys_memory_compat.c"

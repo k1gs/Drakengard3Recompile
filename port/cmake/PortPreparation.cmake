@@ -88,6 +88,7 @@ set(PORT_PREPARATION_INPUTS
     "${PS3RECOMP_DIR}/libs/video/cellVideoOut.c"
     "${PS3RECOMP_DIR}/libs/video/cellVideoOut.h"
     "${PORT_SOURCE_DIR}/../scripts/prepare_spu_tasks.py"
+    "${PS3RECOMP_DIR}/runtime/spu/spurs_job.c"
     "${PORT_SOURCE_DIR}/../scripts/prepare_spu_dispatch.py"
     "${PORT_SOURCE_DIR}/../scripts/prepare_gcm.py"
     "${PS3RECOMP_DIR}/libs/video/sys_rsx.c"

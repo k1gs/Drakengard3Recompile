@@ -1,6 +1,6 @@
-"""Pin asynchronous task identity and arguments before starting a host worker."""
+"""Prepare SPURS workload dispatch and pin asynchronous task arguments."""
 from prepare_jobchains import prepare as prepare_jobchains
-from compat_source import resolve_local_includes
+from compat_source import resolve_local_includes, write_if_changed
 
 
 def once(text, old, new):
@@ -10,6 +10,16 @@ def once(text, old, new):
 
 
 def workload(text):
+    # A chain can run the same binary from many distinct job descriptors.
+    # Validate the binary's current bytes before reusing its fingerprint.
+    job_lookup = '''int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+                              uint32_t job_ea, uint32_t job_desc_size)
+{
+    if (!image || image_size == 0) return 0;
+
+    uint64_t fp = spu_workload_fingerprint(image, image_size);'''
+    text = once(text, job_lookup, job_lookup.replace('spu_workload_fingerprint(',
+                                                     'port_spu_image_fingerprint('))
     text = once(text, '} spu_async_job;', '    uint8_t taskinfo[48];\n} spu_async_job;')
     text = once(text, 'static void ts_unlock(void) { InterlockedExchange(&s_ts_lock, 0); }',
         'static void ts_unlock(void) { InterlockedExchange(&s_ts_lock, 0); }\n'
@@ -102,7 +112,25 @@ uint64_t port_spu_async_contract_fingerprint(const void* image, size_t size) {
         'int port_dispatch_task_locked(const uint8_t*,uint32_t,uint32_t,uint32_t,uint32_t);\n') + text
 
 
+def prepare_job_local_store(sdk, output):
+    source = sdk / 'runtime/spu/spurs_job.c'
+    text = source.read_text(encoding='utf-8')
+    # The context owns a zeroed local store for the entire synchronous call.
+    # Stage the binary, DMA inputs and descriptor directly into that store.
+    text = once(text, '''    uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
+    if (!ls) return -1;''', '''    spu_context ctx;
+    spu_context_init(&ctx, 0);
+    uint8_t* ls = ctx.ls;''')
+    text = once(text, '''    spu_context ctx;
+    spu_context_init(&ctx, 0);
+    ctx.image_id = image_id;
+    memcpy(ctx.ls, ls, SPU_LS_SIZE);''', '    ctx.image_id = image_id;')
+    text = once(text, '    free(ls);\n    return 0;', '    return 0;')
+    write_if_changed(output / 'spurs_job_compat.c', resolve_local_includes(text, source, sdk))
+
+
 def prepare_spurs(sdk, output):
+    prepare_job_local_store(sdk, output)
     source = sdk / 'libs/spurs/cellSpurs.c'
     text = source.read_text(encoding='utf-8')
     # The taskset argument is a guest BE doubleword, not a host struct field.

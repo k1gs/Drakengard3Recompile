@@ -4,16 +4,63 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 #include <vector>
 
-extern "C" uint64_t spu_workload_fingerprint(const void*, size_t);
+#include "spu_workload.h"
+
+extern "C" void lv2_init_syscalls();
+extern "C" uint8_t* vm_base;
+extern "C" void vm_write32(uint64_t, uint32_t);
+extern "C" void vm_write64(uint64_t, uint64_t);
 extern "C" uint64_t port_spu_async_contract_fingerprint(const void*, size_t);
 extern "C" uint64_t port_spu_image_cache_hits;
 
 namespace {
 
 using TestImage = std::array<uint8_t, 32 * 1024>;
+
+int executed_image;
+bool valid_local_store;
+
+void remember_job(spu_context* ctx)
+{
+    executed_image = ctx->image_id;
+    // This byte is outside every region in our descriptor. Each invocation
+    // must start with a fresh store even after the previous job modified it.
+    valid_local_store = ctx->ls[0x20000] == 0 && ctx->ls[0] == 0x41 &&
+                        ctx->ls[15] == (executed_image == 204 ? 0x41 : 0x42);
+    ctx->ls[0x20000] = 0xff;
+}
+
+bool check_job_dispatch()
+{
+    lv2_init_syscalls();
+    constexpr uint32_t binary = 0x66000, descriptor = 0x64000;
+    constexpr uint32_t size = 16;
+    auto* image = vm_base + binary;
+    std::memset(vm_base + descriptor, 0, 256);
+    vm_write64(descriptor, binary);
+    vm_write32(descriptor + 8, 0x00010000); // one 16-byte unit
+    std::memset(image, 0x41, size);
+    spu_workload_register_img(spu_workload_fingerprint(image, size), remember_job, 204, "original");
+    image[size - 1] = 0x42;
+    spu_workload_register_img(spu_workload_fingerprint(image, size), remember_job, 205, "modified");
+
+    auto dispatch = [&](uint8_t last_byte, int expected) {
+        image[size - 1] = last_byte;
+        executed_image = 0;
+        return spu_workload_dispatch_job(image, size, descriptor, 256) == 1 &&
+               executed_image == expected && valid_local_store;
+    };
+    if (!dispatch(0x41, 204))
+        return false;
+    std::atomic_ref<uint64_t> hits(port_spu_image_cache_hits);
+    const auto before = hits.load(std::memory_order_relaxed);
+    return dispatch(0x41, 204) && hits.load(std::memory_order_relaxed) > before &&
+           dispatch(0x42, 205) && dispatch(0x41, 204);
+}
 
 bool matches_reference(const void* data, size_t size)
 {
@@ -109,11 +156,12 @@ extern "C" int port_check_spu_image_cache()
     uint64_t checksum = 0;
     const double original_seconds = time_1000_lookups(image, spu_workload_fingerprint, checksum);
     const double cached_seconds = time_1000_lookups(image, port_spu_async_contract_fingerprint, checksum);
-    const bool passed = values && warm && mutations && sizes && bounded && parallel && checksum == 0;
+    const bool jobs = check_job_dispatch();
+    const bool passed = values && warm && mutations && sizes && bounded && parallel && jobs && checksum == 0;
     std::fprintf(stderr,
                  "[compat-check] SPU image cache values=%d warm=%d mutations=%d sizes/moved=%d "
-                 "bounded=%d parallel=%d %s; 1000x32KiB original=%.6fs cached=%.6fs\n",
-                 values, warm, mutations, sizes, bounded, parallel, passed ? "PASS" : "FAIL",
+                 "bounded=%d parallel=%d jobs=%d %s; 1000x32KiB original=%.6fs cached=%.6fs\n",
+                 values, warm, mutations, sizes, bounded, parallel, jobs, passed ? "PASS" : "FAIL",
                  original_seconds, cached_seconds);
     return passed ? 0 : 1;
 }
