@@ -44,6 +44,10 @@ static int port_check_byte_rotations_and_word_controls(void)
     return 1;
 }
 
+#ifdef PORT_SPU_SSE41_SHUFFLE
+int port_check_spu_simd_ops(void);
+#endif
+
 int port_check_spu_interpreter_cache(void)
 {
     static const uint32_t operands[] = {
@@ -81,6 +85,9 @@ int port_check_spu_interpreter_cache(void)
         u128 actual = port_spu_shuffle(a, b, control);
         if (memcmp(&expected, &actual, sizeof(actual))) return 1;
     }
+#ifdef PORT_SPU_SSE41_SHUFFLE
+    if (port_check_spu_simd_ops()) return 1;
+#endif
     if (!port_check_byte_rotations_and_word_controls()) {
         fprintf(stderr, "[compat-check] SPU byte rotation or word insertion selector mismatch\n");
         return 1;

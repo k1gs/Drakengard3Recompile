@@ -42,11 +42,32 @@ set(SPU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../work/full-spu-001" CACHE PATH
     "Directory holding the lifted SPU images (<SPU_DIR>/<image>/spu_recomp.c)")
 option(PORT_ENABLE_SPU "Compile and register the title's lifted SPU images" ON)
 
+set(PORT_SPU_SIMD OFF)
+if(WIN32 AND CMAKE_C_COMPILER_ID MATCHES "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+    set(PORT_SPU_SIMD ON)
+endif()
+
 set(SPU_SOURCES "")
 if(PORT_ENABLE_SPU)
     file(GLOB SPU_LIFTED CONFIGURE_DEPENDS "${SPU_DIR}/*/spu_recomp.c"
         "${SPU_DIR}/msdsp_native/plugin_*/spu_recomp.c")
     if(SPU_LIFTED)
+        if(PORT_SPU_SIMD)
+            foreach(lift IN LISTS SPU_LIFTED)
+                if(lift MATCHES "/rawjob_27E63EA06003D416/spu_recomp[.]c$")
+                    get_filename_component(byte_loop_dir "${lift}" DIRECTORY)
+                    set(byte_loop_source "${CMAKE_CURRENT_BINARY_DIR}/spu_byte_loops.c")
+                    set(generator "${PORT_SOURCE_DIR}/../scripts/prepare_spu_byte_loops.py")
+                    add_custom_command(OUTPUT "${byte_loop_source}"
+                        COMMAND "${Python3_EXECUTABLE}" "${generator}" "${lift}" "${byte_loop_source}"
+                        DEPENDS "${lift}" "${generator}" "${PORT_SOURCE_DIR}/../scripts/compat_source.py"
+                        VERBATIM)
+                    list(REMOVE_ITEM SPU_LIFTED "${lift}")
+                    list(APPEND SPU_LIFTED "${byte_loop_source}")
+                    break()
+                endif()
+            endforeach()
+        endif()
         list(LENGTH SPU_LIFTED SPU_IMAGE_COUNT)
         message(STATUS "Lifted SPU:      ${SPU_IMAGE_COUNT} image(s)")
         # The musttail indirect-branch fast path. Excluded from the runtime
@@ -206,8 +227,11 @@ endif()
 if(CMAKE_C_COMPILER_ID MATCHES "Clang")
     set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/spu_interp_compat.c" APPEND
         PROPERTY COMPILE_OPTIONS "-O2;-ffp-contract=off")
-    if(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
-        target_sources(${PROJECT_NAME} PRIVATE runtime/spu_shuffle_sse41.c)
+    if(PORT_SPU_SIMD)
+        if(byte_loop_source)
+            set_property(SOURCE "${byte_loop_source}" APPEND PROPERTY INCLUDE_DIRECTORIES "${byte_loop_dir}")
+        endif()
+        target_sources(${PROJECT_NAME} PRIVATE runtime/spu_shuffle_sse41.c checks/spu_simd_checks.c)
         set_source_files_properties(runtime/spu_shuffle_sse41.c PROPERTIES
             INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/runtime/spu"
             COMPILE_OPTIONS "-O2")
