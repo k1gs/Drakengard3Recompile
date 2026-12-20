@@ -28,11 +28,14 @@ static void port_feedback_release(void)
 }
 static void port_feedback_begin_batch(void)
 {
-    /* The caller has already waited for the submission fence. A timed-out
-     * wait must not allow replacing resources that commands still reference. */
+    /* The caller has already waited for this parity's submission fence. A
+     * timed-out wait must not allow reusing resources that commands reference. */
+    const u64 required=port_parity_ticket[s_d3d.vp_parity&1]
+        ? port_parity_ticket[s_d3d.vp_parity&1]
+        : s_d3d.fence_values[s_d3d.frame_index];
     if(port_feedback_count && s_d3d.fence &&
        (FAILED(s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device)) ||
-        s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence)<s_d3d.fence_values[s_d3d.frame_index])) {
+        s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence)<required)) {
         fprintf(stderr,"[feedback] submission fence incomplete\n");abort();
     }
     port_feedback_batch++;
@@ -65,7 +68,7 @@ static ID3D12Resource* port_feedback_copy(int source)
             }
             slot=&port_feedback_surfaces[port_feedback_count++];
         }
-        if(slot->resource) slot->resource->lpVtbl->Release(slot->resource);
+        if(slot->resource) port_retire_resources(slot->resource,NULL);
         memset(slot,0,sizeof(*slot));slot->desc=desc;slot->source=source;
         D3D12_RESOURCE_DESC read_desc=desc;read_desc.Flags=D3D12_RESOURCE_FLAG_NONE;
         D3D12_HEAP_PROPERTIES hp={0};hp.Type=D3D12_HEAP_TYPE_DEFAULT;
@@ -110,7 +113,7 @@ static void port_feedback_bind(const D3D12DrawRecord* dr,u32 draw,int color,cons
         if(k==count) {copied[count]=source;snapshots[count++]=port_feedback_copy(source);}
         /* Every draw has a separate descriptor window. The snapshot itself
          * can be reused in GPU order after its previous readers finish. */
-        srv_write(DRAW_SRV_BASE+draw*PORT_TEXTURE_UNITS+u,snapshots[k],
+        srv_write(port_draw_srv_base()+draw*PORT_TEXTURE_UNITS+u,snapshots[k],
             (DXGI_FORMAT)s_d3d.off_rt[source].dxgi,
             rsx_remap_to_d3d(dr->tex[u].ctrl1,dr->tex[u].fmt&0x9Fu));
         if(getenv("PORT_RENDER_TRACE")) {

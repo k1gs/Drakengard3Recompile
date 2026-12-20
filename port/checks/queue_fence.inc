@@ -1,3 +1,87 @@
+static struct {
+    u32 eas[8];
+    u32 vals[8];
+    volatile LONG count;
+} port_async_label_test_log;
+
+static void port_async_label_test_observe(u32 guest_ea, u32 value)
+{
+    LONG idx = InterlockedIncrement(&port_async_label_test_log.count) - 1;
+    if (idx >= 0 && idx < 8) {
+        port_async_label_test_log.eas[idx] = guest_ea;
+        port_async_label_test_log.vals[idx] = value;
+    }
+}
+
+static int port_check_async_1d70_contract(ID3D12Device* device, ID3D12CommandQueue* queue,
+                                          ID3D12CommandAllocator* allocator,
+                                          ID3D12GraphicsCommandList* list,
+                                          ID3D12Fence* gate, u64 gate_base)
+{
+    (void)device;
+    memset(&port_async_label_test_log, 0, sizeof(port_async_label_test_log));
+    port_async_label_observer = port_async_label_test_observe;
+
+    ID3D12Resource* r1 = port_rt_buffer(64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, 0);
+    ID3D12Resource* r2 = port_rt_buffer(64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, 0);
+    ID3D12CommandList* lists[] = {(ID3D12CommandList*)list};
+
+    port_rt_require(allocator->lpVtbl->Reset(allocator));
+    port_rt_require(list->lpVtbl->Reset(list, allocator, NULL));
+    port_rt_require(list->lpVtbl->Close(list));
+
+    /* Submission 1 behind gate_base + 1: enqueue label 0x1111 + retire r1. */
+    port_rt_require(queue->lpVtbl->Wait(queue, gate, gate_base + 1));
+    port_execute_render_list(lists);
+    const u64 t1 = port_queue_cover_tail();
+    port_retire_resources(r1, NULL);
+    port_stamp_retired_rts(t1);
+    int ok = port_async_labels_enqueue(s_d3d.fence, t1, 0xF0000FF0u, 0x1111u);
+
+    /* Submission 2 behind gate_base + 2: enqueue label 0x2222 + empty-batch 0x3333 + retire r2. */
+    port_rt_require(queue->lpVtbl->Wait(queue, gate, gate_base + 2));
+    port_execute_render_list(lists);
+    const u64 t2 = port_queue_cover_tail();
+    port_retire_resources(r2, NULL);
+    port_stamp_retired_rts(t2);
+    ok &= (t2 > t1);
+    ok &= port_async_labels_enqueue(s_d3d.fence, t2, 0xF0000FF0u, 0x2222u);
+    ok &= port_async_labels_enqueue(s_d3d.fence, t2, 0xF0000FF0u, 0x3333u);
+
+    /* Neither label nor retired resource may complete while gate is closed. */
+    Sleep(15);
+    port_release_retired_rts();
+    ok &= (ReadAcquire(&port_async_label_test_log.count) == 0);
+    ok &= (port_retired_rt_count == 2);
+
+    /* Open gate 1: only t1's label and retired resource may publish/release. */
+    port_rt_require(gate->lpVtbl->Signal(gate, gate_base + 1));
+    port_queue_check(port_wait_queue_ticket(t1, PORT_WAIT_OTHER), "wait t1");
+    port_async_labels_flush(t1);
+    Sleep(10);
+    port_release_retired_rts();
+    ok &= (ReadAcquire(&port_async_label_test_log.count) == 1);
+    ok &= (port_async_label_test_log.eas[0] == 0xF0000FF0u && port_async_label_test_log.vals[0] == 0x1111u);
+    ok &= (port_retired_rt_count == 1);
+
+    /* Open gate 2 and drain tail: remaining labels publish in strict order and r2 frees. */
+    port_rt_require(gate->lpVtbl->Signal(gate, gate_base + 2));
+    wait_for_gpu();
+    port_release_retired_rts();
+    ok &= (ReadAcquire(&port_async_label_test_log.count) == 3);
+    ok &= (port_async_label_test_log.vals[1] == 0x2222u && port_async_label_test_log.vals[2] == 0x3333u);
+    ok &= (port_retired_rt_count == 0);
+
+    port_async_labels_shutdown();
+    port_async_label_observer = NULL;
+    port_destroy_retired_rts();
+    fprintf(stderr, "[compat-check] async 1d70 ordered-labels=%ld vals=%X,%X,%X retired-left=%u %s\n",
+            (long)port_async_label_test_log.count,
+            port_async_label_test_log.vals[0], port_async_label_test_log.vals[1],
+            port_async_label_test_log.vals[2], port_retired_rt_count, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 /* Hold the real renderer queue behind a CPU-released fence. An early or
  * stale completion would make either the fence check or the second copy fail. */
 int port_check_queue_fence_gpu(void)
@@ -89,6 +173,8 @@ int port_check_queue_fence_gpu(void)
         }
         port_queue_gpu_profile_release();
     }
+
+    passed &= port_check_async_1d70_contract(device, s_d3d.cmd_queue, allocator, list, gate, 2);
 
     fprintf(stderr, "[compat-check] queue fence copies=2 tickets=%llu,%llu signals=%u reused=%u %s\n",
             (unsigned long long)tickets[0], (unsigned long long)tickets[1],

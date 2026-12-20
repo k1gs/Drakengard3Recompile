@@ -20,7 +20,8 @@ def prepare_semaphore_wait(text):
 static volatile LONG port_semaphore_wait_address;
 static u32 s_sema_resume_arg;
 static int s_sema_waiting;
-static u32 s_sema_offset = 0;''')
+static u32 s_sema_offset = 0;
+static u32 s_be_sema_offset = 0;''')
     wait_function = 'void cellGcm_fifo_kick_wait(unsigned ms)'
     replace(wait_function, '#include "rsx/fifo/semaphore_wake.inc"\n\n' + wait_function)
     notification = '    if(!size || !s_gcm_kick_ev) return;'
@@ -34,6 +35,7 @@ static void port_sema_reset(void)
 {
     InterlockedExchange(&port_semaphore_wait_address, 0);
     s_sema_offset = 0;
+    s_be_sema_offset = 0;
     s_sema_resume_arg = 0;
     s_sema_waiting = 0;
 }''')
@@ -86,6 +88,19 @@ static void port_sema_reset(void)
                     continue;
                 }
 ''' + insert)
+    replace('''                    if (m == 0x50u) port_renderer_submit_for(PORT_QUEUE_REFERENCE_50);
+                    if (m == 0x1D70u) port_renderer_submit_for(PORT_QUEUE_SEMAPHORE_1D70);
+                    if (m == 0x1D74u) port_renderer_submit_for(PORT_QUEUE_SEMAPHORE_1D74);''',
+            '''                    if (m == 0x1D6Cu) s_be_sema_offset = vm_read32(dea);
+                    if (m == 0x1D70u) {
+                        const u32 raw_val = vm_read32(dea);
+                        const u32 swapped = (raw_val & 0xff00ff00u) |
+                            ((raw_val >> 16) & 0xffu) | ((raw_val & 0xffu) << 16);
+                        port_renderer_submit_1d70(GCM_LABEL_GUEST_BASE + (s_be_sema_offset & 0x00FFFFFFu), swapped);
+                        continue;
+                    }
+                    if (m == 0x50u) port_renderer_submit_for(PORT_QUEUE_REFERENCE_50);
+                    if (m == 0x1D74u) port_renderer_submit_for(PORT_QUEUE_SEMAPHORE_1D74);''')
     tail = '            s_fifo_getoff += 4 + count * 4;\n            if (port_flip_boundary)'
     replace(tail, '''            if (s_sema_waiting) {
                 why = "semaphore-acquire";

@@ -7,6 +7,28 @@ static const char* const port_queue_cause_names[PORT_QUEUE_CAUSES] = {
     "present", "sema1d70", "sema1d74", "ref50", "sema6c", "zpass", "nv0039", "flip", "other"
 };
 #include "renderer/queue/timestamps.inc"
+#include "renderer/queue/async_labels.inc"
+static u64 port_parity_ticket[2];
+static int port_async_1d70_mode = -1;
+static int port_async_batch;
+static u32 port_async_label_ea;
+static u32 port_async_label_val;
+static void port_stamp_retired_rts(u64 ticket);
+static void port_texture_stamp_used(u64 ticket);
+
+static int port_async_1d70_enabled(void)
+{
+    if (port_async_1d70_mode < 0) {
+        const char* e = getenv("PORT_ASYNC_1D70");
+        port_async_1d70_mode = (!e || !*e || strcmp(e, "0") != 0) ? 1 : 0;
+    }
+    return port_async_1d70_mode;
+}
+
+static inline u32 port_draw_srv_base(void)
+{
+    return DRAW_SRV_BASE + (u32)(s_d3d.vp_parity & 1) * MAX_DRAWS * PORT_TEXTURE_UNITS;
+}
 typedef enum {
     PORT_WAIT_SHARED_REUSE,
     PORT_WAIT_BACKBUFFER,
@@ -115,7 +137,16 @@ static HRESULT port_wait_queue_ticket(u64 ticket, PortQueueWaitSite site)
 
 static void port_wait_for_tail(PortQueueWaitSite site)
 {
-    port_queue_check(port_wait_queue_ticket(port_queue_cover_tail(), site), "drain render queue");
+    const u64 ticket = port_queue_cover_tail();
+    port_queue_check(port_wait_queue_ticket(ticket, site), "drain render queue");
+    port_async_labels_flush(ticket);
+}
+
+static void port_wait_parity(unsigned parity, PortQueueWaitSite site)
+{
+    const u64 ticket = port_parity_ticket[parity & 1];
+    if (!ticket) return;
+    port_queue_check(port_wait_queue_ticket(ticket, site), "acquire upload parity");
 }
 
 static void wait_for_gpu(void)
@@ -133,11 +164,29 @@ static void port_wait_for_zpass_readback(void)
 
 static void move_to_next_frame(int presented)
 {
-    port_queue_cover_tail();
+    const u32 submitted_parity = (u32)((s_d3d.vp_parity ^ 1) & 1);
+    const u32 next_parity = (u32)(s_d3d.vp_parity & 1);
+    const u64 ticket = port_queue_cover_tail();
+    port_parity_ticket[submitted_parity] = ticket;
+    port_stamp_retired_rts(ticket);
+    port_texture_stamp_used(ticket);
+    if (port_async_batch) {
+        if (!port_async_labels_enqueue(s_d3d.fence, ticket, port_async_label_ea, port_async_label_val)) {
+            port_queue_check(port_wait_queue_ticket(ticket, PORT_WAIT_COMPLETION),
+                             "publish fallback 1d70 label");
+            port_async_label_publish_now(port_async_label_ea, port_async_label_val);
+        }
+        /* Wait only for the OTHER parity (submission N-1) before the FIFO
+         * writes submission N+1 into it; submission N stays in flight on GPU. */
+        port_wait_parity(next_parity, PORT_WAIT_SHARED_REUSE);
+        return;
+    }
     s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
     PortQueueWaitSite site = presented ? PORT_WAIT_BACKBUFFER : PORT_WAIT_OFFSCREEN_TAIL;
     port_queue_check(port_wait_queue_ticket(s_d3d.fence_values[s_d3d.frame_index], site),
                      "acquire back buffer");
+    if (presented)
+        port_wait_parity(next_parity, PORT_WAIT_SHARED_REUSE);
 }
 
 static void port_emit_queue_stats(void)

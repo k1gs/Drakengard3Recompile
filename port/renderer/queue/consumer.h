@@ -16,3 +16,4 @@ typedef enum {
 
 void port_renderer_submit_for(PortQueueCause cause);
 void port_renderer_submit_pending(void);
+void port_renderer_submit_1d70(unsigned int guest_ea, unsigned int value);

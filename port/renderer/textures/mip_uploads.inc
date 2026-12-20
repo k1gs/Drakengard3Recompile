@@ -169,6 +169,7 @@ static int vp_upload_tex_slot(u32 off,u32 w,u32 h,u32 fmt,int cube,u32 mips,u32 
     const double upload_started = profile ? perf_now() : 0.0;
     VPTexSlot* t=&s_d3d.vp_tex[slot];
     if (t->used) abort();
+    port_texture_wait_slot(t);
     if (t->res && !port_mip_key_equal(t, off, w, h, fmt, cube, count, pitch))
         ++s_port_texture_evictions;
     if(t->res && (t->w!=w || t->h!=h || t->fmt!=fmt || t->cube!=cube || t->mip_levels!=count)) {
@@ -263,10 +264,13 @@ static int port_texture_fence_complete(ID3D12Fence* fence, UINT64 submitted)
 
 static void port_require_texture_fence(void)
 {
+    const u64 required = port_parity_ticket[s_d3d.vp_parity & 1]
+        ? port_parity_ticket[s_d3d.vp_parity & 1]
+        : s_d3d.fence_values[s_d3d.frame_index];
     if (s_port_texture_retained_bytes &&
-        !port_texture_fence_complete(s_d3d.fence, s_d3d.fence_values[s_d3d.frame_index])) {
+        !port_texture_fence_complete(s_d3d.fence, required)) {
         fprintf(stderr, "[mip-upload] texture cache still owned by submission %llu\n",
-                (unsigned long long)s_d3d.fence_values[s_d3d.frame_index]);
+                (unsigned long long)required);
         abort();
     }
 }

@@ -10,6 +10,7 @@ def prepare(text):
 
     once('    u32 csum;           /* sparse checksum of the source bytes last uploaded */',
          '    u64 last_used;      /* host cache access order; never guest time */\n'
+         '    u64 last_ticket;    /* last GPU fence ticket that referenced this slot */\n'
          '    size_t retained_bytes; /* source snapshot and both D3D12 allocations */\n'
          '    u32 csum;           /* sparse checksum of the source bytes last uploaded */')
 
@@ -63,8 +64,23 @@ static int port_texture_free_slot(const VPTexSlot* slots, unsigned count)
     return port_texture_oldest_resident(slots, count);
 }
 
+static void port_texture_stamp_used(u64 ticket)
+{
+    if (!ticket || !s_d3d.vp_tex) return;
+    for (unsigned i = 0; i < s_d3d.vp_tex_capacity; ++i)
+        if (s_d3d.vp_tex[i].used) s_d3d.vp_tex[i].last_ticket = ticket;
+}
+
+static void port_texture_wait_slot(const VPTexSlot* slot)
+{
+    if (!slot || !slot->last_ticket || !s_d3d.fence) return;
+    port_queue_check(port_wait_queue_ticket(slot->last_ticket, PORT_WAIT_SHARED_REUSE),
+                     "reuse texture slot");
+}
+
 static void port_texture_release_slot_storage(VPTexSlot* slot)
 {
+    port_texture_wait_slot(slot);
     if (slot->res) slot->res->lpVtbl->Release(slot->res);
     if (slot->up) slot->up->lpVtbl->Release(slot->up);
     free(slot->source_bytes);

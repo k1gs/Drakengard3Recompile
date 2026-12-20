@@ -9,7 +9,7 @@ typedef struct PortSamplerPage {
     unsigned used;
     D3D12_SAMPLER_DESC tables[PORT_SAMPLER_TABLES][PORT_TEXTURE_UNITS];
 } PortSamplerPage;
-static PortSamplerPage* port_sampler_pages;
+static PortSamplerPage* port_sampler_pages[2];
 static u32 port_sampler_increment;
 static uint64_t port_sampler_tables_created,port_sampler_tables_reused;
 
@@ -66,16 +66,18 @@ static int port_decode_sampler(const D3D12DrawRecord* dr,unsigned unit,D3D12_SAM
     return 1;
 }
 
-/* Called only after wait_for_gpu; retained heaps may now be rewritten. */
+/* Called only after this parity's submission fence; retained heaps may now be rewritten. */
 static void port_samplers_begin_batch(void)
 {
-    for(PortSamplerPage* p=port_sampler_pages;p;p=p->next) p->used=0;
+    for(PortSamplerPage* p=port_sampler_pages[s_d3d.vp_parity&1];p;p=p->next) p->used=0;
 }
 static void port_samplers_release(void)
 {
-    while(port_sampler_pages) {
-        PortSamplerPage* p=port_sampler_pages;port_sampler_pages=p->next;
-        p->heap->lpVtbl->Release(p->heap);free(p);
+    for(unsigned parity=0;parity<2;parity++) {
+        while(port_sampler_pages[parity]) {
+            PortSamplerPage* p=port_sampler_pages[parity];port_sampler_pages[parity]=p->next;
+            p->heap->lpVtbl->Release(p->heap);free(p);
+        }
     }
 }
 static D3D12_GPU_DESCRIPTOR_HANDLE port_sampler_table(const D3D12DrawRecord* dr,u32 mask,ID3D12DescriptorHeap** heap)
@@ -90,8 +92,9 @@ static D3D12_GPU_DESCRIPTOR_HANDLE port_sampler_table(const D3D12DrawRecord* dr,
             abort();
         }
     }
-    PortSamplerPage* free_page=NULL;PortSamplerPage** tail=&port_sampler_pages;
-    for(PortSamplerPage* p=port_sampler_pages;p;p=p->next) {
+    PortSamplerPage** list=&port_sampler_pages[s_d3d.vp_parity&1];
+    PortSamplerPage* free_page=NULL;PortSamplerPage** tail=list;
+    for(PortSamplerPage* p=*list;p;p=p->next) {
         for(unsigned i=0;i<p->used;i++) if(!memcmp(p->tables[i],table,sizeof(table))) {
             D3D12_GPU_DESCRIPTOR_HANDLE h;p->heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(p->heap,&h);
             h.ptr+=(u64)i*PORT_TEXTURE_UNITS*port_sampler_increment;*heap=p->heap;
