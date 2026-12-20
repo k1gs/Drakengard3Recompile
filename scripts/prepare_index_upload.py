@@ -11,10 +11,12 @@ def prepare(text):
 
     replace('#include <initguid.h>', '#include <initguid.h>\n#include "renderer/vertices/inputs.inc"')
     replace('typedef struct { float v[4]; } VPSlot;', '')
-    replace('    u32 vb_byte_offset; /*', '''    u32 first_index, index_count;
+    replace('    u32 vb_byte_offset; /*', '''    u64 cached_vb_va, cached_ib_va;
+    u32 cached_vb_bytes, cached_ib_bytes;
+    u32 first_index, index_count;
     u32 uploaded_snapshots;
     u16 stored_attributes;
-    u8 stride_slots, last_packet_indexed;
+    u8 stride_slots, last_packet_indexed, cached_ib_r16;
     u32 vb_byte_offset; /*''')
     replace('    ID3DBlob* vs;\n    int uses_c03;', '''    ID3DBlob* vs;
     PortVertexInputs inputs, upload_inputs;
@@ -102,7 +104,8 @@ static int vp_lookup_vs(const rsx_state* st, int cached_only)
     append = 'port_append_geometry(pv, emitted, index_upload);\n            s_d3d.merge_first_end = first + count;\n            return;'
     if original_merge.count(append) != 1:
         raise ValueError('Pinned indexed packet concatenation changed')
-    merge = original_merge.replace('if (emitted && ', 'if (', 1).replace(append, 'return pv;')
+    merge = original_merge.replace('if (emitted && ', 'if (', 1).replace(append, 'return pv;').replace(
+        'pv->is_vp &&', 'pv->is_vp && !pv->cached_vb_va &&', 1)
     helper = 'static D3D12DrawRecord* port_vertex_merge_target(u32 primitive, u32 first, u32 rec)\n{\n' + merge + '    return NULL;\n}\n\n'
     indexed = indexed.replace(original_merge, '''    if (emitted && merge) {
         port_append_geometry(merge, emitted, index_upload);
@@ -153,12 +156,29 @@ static int vp_lookup_vs(const rsx_state* st, int cached_only)
     replace(full_check, full_check + '''
     D3D12DrawRecord* merge = port_vertex_merge_target(primitive, first, rec);
     int cached_vs = -1;
+    PortMeshEntry* cached_entry = NULL;
     PortVertexUpload upload = {0};
     upload.draw_start = merge ? merge->first_index : rec / VP_VERT_STRIDE;
     upload.continuation = merge && merge->last_packet_indexed;
     upload.stride_slots = 16;
     if (merge && merge->stride_slots < 16) index_upload = 1;
-    if (index_upload) {
+    if (allow_cache && !merge && index_upload &&
+        port_try_draw_indexed_cached(s_d3d.current_rsx_state, first, count, &cached_vs, &cached_entry)) {
+        upload.required = port_record_input_union(cached_vs, 0);
+        upload.stored = upload.required;
+        upload.stride_slots = cached_entry->stride_slots;
+        upload.snapshots = cached_entry->unique_verts;
+        emitted = count;
+    } else if (primitive == RSX_PRIMITIVE_TRIANGLES && count > 256) {
+        u32 cur = first, rem = count;
+        while (rem > 0) {
+            u32 chunk = rem > 256 ? 256 : rem;
+            port_d3d12_draw_indexed_impl(ud, primitive, cur, chunk, 0);
+            cur += chunk;
+            rem -= chunk;
+        }
+        return;
+    } else if (index_upload) {
         if (!merge && s_d3d.draw_count < MAX_DRAWS)
             cached_vs = vp_lookup_vs(s_d3d.current_rsx_state, 1);
         upload.required = port_record_input_union(merge ? merge->vs_idx : cached_vs, merge != NULL);
@@ -168,9 +188,89 @@ static int vp_lookup_vs(const rsx_state* st, int cached_only)
         upload.stride_slots = merge ? merge->stride_slots : port_vertex_stride_slots(upload.stored);
     }''')
     record = '        port_record_geometry(dr, rec, emitted, index_upload);'
-    replace(record, record + '\n        dr->stride_slots = (u8)upload.stride_slots;\n        port_record_uploaded_inputs(dr, &upload);')
+    replace(record, record + '''
+        dr->stride_slots = (u8)upload.stride_slots;
+        if (cached_entry) {
+            dr->first_index = 0;
+            dr->index_count = emitted;
+            dr->cached_vb_va = cached_entry->vb_gpu_va;
+            dr->cached_vb_bytes = cached_entry->vb_bytes;
+            dr->cached_ib_va = cached_entry->ib_gpu_va;
+            dr->cached_ib_bytes = cached_entry->ib_bytes;
+            dr->cached_ib_r16 = cached_entry->ib_r16;
+        }
+        port_record_uploaded_inputs(dr, &upload);''')
+    replace('    if (primitive == RSX_PRIMITIVE_QUADS)             emitted = upload_quads_vp_indexed(s_d3d.current_rsx_state, first, count);',
+            '    if (cached_entry) { /* populated via static mesh cache */ }\n    else if (primitive == RSX_PRIMITIVE_QUADS)        emitted = upload_quads_vp_indexed(s_d3d.current_rsx_state, first, count);')
     replace('upload_tris_vp_indexed(s_d3d.current_rsx_state, first, count);',
             'upload_tris_vp_indexed(s_d3d.current_rsx_state, first, count, index_upload, &upload);')
+    replace('        s_d3d.merge_prev_draw = (primitive == RSX_PRIMITIVE_TRIANGLES);',
+            '        s_d3d.merge_prev_draw = (!cached_entry && primitive == RSX_PRIMITIVE_TRIANGLES);')
+    replace('static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)\n{',
+            '#include "renderer/vertices/mesh_cache.inc"\n\nstatic void port_d3d12_draw_indexed_impl(void* ud, u32 primitive, u32 first, u32 count, int allow_cache)\n{')
+    replace('    s_d3d.merge_first_end = first + count;\n    }\n}\n\nstatic void d3d12_bind_texture(',
+            '''    s_d3d.merge_first_end = first + count;
+    }
+}
+
+static void port_flush_pending_indexed_impl(void)
+{
+    const u32 first = port_pending_indexed.first;
+    const u32 count = port_pending_indexed.count;
+    port_pending_indexed.active = 0;
+    port_d3d12_draw_indexed_impl(NULL, RSX_PRIMITIVE_TRIANGLES, first, count, 1);
+}
+
+void port_renderer_flush_pending_indexed(void)
+{
+    if (!port_pending_indexed.active) return;
+    port_flush_pending_indexed_impl();
+}
+
+static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
+{
+    const rsx_state* st = s_d3d.current_rsx_state;
+    if (primitive == RSX_PRIMITIVE_TRIANGLES && s_d3d.pipeline_ready &&
+        count > 0 && count <= MAX_VERTICES && s_d3d.vp_vb_mapped && s_d3d.vp_root_sig &&
+        port_use_index_upload && !port_needs_expanded_debug_vertices() &&
+        st && st->vertex_attribs[0].enabled) {
+        if (port_pending_indexed.active) {
+            if (port_pending_indexed.state == st &&
+                port_pending_indexed.begin_epoch == st->begin_epoch &&
+                port_pending_indexed.index_offset == st->index_array_offset &&
+                port_pending_indexed.index_dma == st->index_array_dma &&
+                first == port_pending_indexed.first + port_pending_indexed.count &&
+                port_pending_indexed.count + count <= PORT_MESH_MAX_INDICES) {
+                port_pending_indexed.count += count;
+                return;
+            }
+            port_flush_pending_indexed_impl();
+        }
+        if (!port_vertex_merge_target(primitive, first, s_d3d.vp_vb_offset)) {
+            port_pending_indexed.active = 1;
+            port_pending_indexed.state = st;
+            port_pending_indexed.begin_epoch = st->begin_epoch;
+            port_pending_indexed.first = first;
+            port_pending_indexed.count = count;
+            port_pending_indexed.index_offset = st->index_array_offset;
+            port_pending_indexed.index_dma = st->index_array_dma;
+            return;
+        }
+    }
+    port_renderer_flush_pending_indexed();
+    port_d3d12_draw_indexed_impl(ud, primitive, first, count, 0);
+}
+
+static void d3d12_bind_texture(''')
+    for cb in (
+        'static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)\n{',
+        'static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)\n{',
+        'static void d3d12_set_render_target(void* ud, const rsx_state* state)\n{',
+        'static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)\n{',
+    ):
+        replace(cb, cb + '\n    port_renderer_flush_pending_indexed();')
+    replace('    port_queue_gpu_profile_begin(s_d3d.cmd_list, port_queue_cause);',
+            '    port_queue_gpu_profile_begin(s_d3d.cmd_list, port_queue_cause);\n    port_mesh_cache_flush_copies(s_d3d.cmd_list);')
     # Reused fixed-function record slots must discard the preceding VP indices.
     pattern = (r'(?m)^( +)s_d3d.draws\[s_d3d.draw_count\].vb_byte_offset = record_offset;\n'
                r'\1s_d3d.draws\[s_d3d.draw_count\].vertex_count   = (emitted|actual_count);')
@@ -186,16 +286,26 @@ static int vp_lookup_vs(const rsx_state* st, int cached_only)
     replace('            int cur_rt = -1; ', '            int index_buffer_bound = 0;\n            int cur_rt = -1; ')
     draw = '                port_zpass_draw(dr,dr->vb_byte_offset / 256);'
     replace(draw, '''                port_check_submitted_inputs(dr, dpso != NULL, perf_on());
-                if (dr->stride_slots < 16 || bound_vbv.StrideInBytes != vbv.StrideInBytes) {
-                    D3D12_VERTEX_BUFFER_VIEW view = port_draw_vertex_view(&vbv, dr);
-                    if (view.BufferLocation != bound_vbv.BufferLocation || view.StrideInBytes != bound_vbv.StrideInBytes) {
-                        s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 1, &view);
-                        bound_vbv = view;
+                if (dr->cached_vb_va) {
+                    D3D12_VERTEX_BUFFER_VIEW cvbv = { dr->cached_vb_va, dr->cached_vb_bytes, (UINT)dr->stride_slots * sizeof(VPSlot) };
+                    D3D12_INDEX_BUFFER_VIEW cibv = { dr->cached_ib_va, dr->cached_ib_bytes,
+                                                     dr->cached_ib_r16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT };
+                    s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 1, &cvbv);
+                    s_d3d.cmd_list->lpVtbl->IASetIndexBuffer(s_d3d.cmd_list, &cibv);
+                    bound_vbv = cvbv;
+                    index_buffer_bound = 0;
+                } else {
+                    if (dr->stride_slots < 16 || bound_vbv.BufferLocation != vbv.BufferLocation || bound_vbv.StrideInBytes != vbv.StrideInBytes) {
+                        D3D12_VERTEX_BUFFER_VIEW view = port_draw_vertex_view(&vbv, dr);
+                        if (view.BufferLocation != bound_vbv.BufferLocation || view.StrideInBytes != bound_vbv.StrideInBytes) {
+                            s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 1, &view);
+                            bound_vbv = view;
+                        }
                     }
-                }
-                if (dr->index_count && !index_buffer_bound) {
-                    port_bind_vp_indices(s_d3d.cmd_list);
-                    index_buffer_bound = 1;
+                    if (dr->index_count && !index_buffer_bound) {
+                        port_bind_vp_indices(s_d3d.cmd_list);
+                        index_buffer_bound = 1;
+                    }
                 }
 ''' + draw)
     replace('                const char* vb=(const char*)s_d3d.vp_vb_mapped+(u64)par*MAX_VERTICES*256+r->vb_byte_offset;\n', '')

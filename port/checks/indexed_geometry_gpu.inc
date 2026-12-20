@@ -268,6 +268,209 @@ static void port_geometry_copy(PortGeometryTarget* target, unsigned mode, ID3D12
     port_rt_buffer_state(target->resource, &target->state, render_state);
 }
 
+static int port_check_mesh_cache_gpu(ID3D12CommandAllocator* allocator,
+                                     ID3D12GraphicsCommandList* list,
+                                     ID3D12RootSignature* root,
+                                     ID3D12PipelineState* pipeline,
+                                     const PortVertexInputs* geometry_inputs,
+                                     PortGeometryTarget* color,
+                                     PortGeometryTarget* depth,
+                                     ID3D12Resource* readback,
+                                     const u8* ref_bytes)
+{
+    int prev_mode = s_mesh_cache.mode;
+    s_mesh_cache.mode = 1;
+    s_mesh_cache.hits = s_mesh_cache.misses = 0;
+    s_mesh_cache.ww_invalidations = s_mesh_cache.iomap_invalidations = 0;
+
+    rsx_state* state = (rsx_state*)calloc(1, sizeof(*state));
+    if (!state) return 0;
+    state->index_array_offset = 0x35000u;
+    state->index_array_dma = 0x10u; /* LOCAL, u16 */
+    const unsigned order[GEOMETRY_REFERENCES] = {0,1,2,0,2,3,4,5,6,0,1,2};
+    const u32 local_base = cellGcmResolveLocated(1, 0);
+    u8* guest_indices = vm_base + local_base + state->index_array_offset;
+    for (unsigned i = 0; i < GEOMETRY_REFERENCES; ++i) {
+        guest_indices[i * 2] = 0;
+        guest_indices[i * 2 + 1] = (u8)order[i];
+    }
+    const unsigned live[] = {0, 7, 13};
+    for (unsigned field = 0; field < 3; ++field) {
+        rsx_vertex_attrib* attr = &state->vertex_attribs[live[field]];
+        attr->enabled = 1;
+        attr->type = 2;
+        attr->size = 4;
+        attr->stride = 48;
+        attr->offset = 0x36000u + field * 16u;
+        for (unsigned point = 0; point < 7; ++point) {
+            VPSlot src[16];
+            port_geometry_fixture_vertex(point, src);
+            const u32 ea = local_base + attr->offset + point * attr->stride;
+            for (unsigned lane = 0; lane < 4; ++lane) {
+                u32 bits;
+                memcpy(&bits, &src[live[field]].v[lane], sizeof(bits));
+                u8* dst = vm_base + ea + 4 * lane;
+                for (unsigned byte = 0; byte < 4; ++byte)
+                    dst[byte] = (u8)(bits >> (8 * (3 - byte)));
+            }
+        }
+    }
+
+    int ok = port_mesh_cache_ensure_device();
+    const unsigned stride_slots = port_vertex_stride_slots(geometry_inputs);
+    PortMeshKey key;
+    ok &= port_mesh_build_key(&key, state, 0, GEOMETRY_REFERENCES, local_base, geometry_inputs, stride_slots);
+    const u64 hash = port_mesh_key_hash(&key);
+
+    /* 1. Cold miss -> build deduplicated VRAM VB+IB (7 unique verts, R16 IB). */
+    ok &= (port_mesh_cache_lookup(&key, hash) == NULL);
+    PortMeshEntry* e1 = port_mesh_cache_build(&key, hash, state, geometry_inputs);
+    ok &= (e1 != NULL && e1->unique_verts == 7 && e1->ib_r16 == 1 && s_mesh_cache.copy_count == 1);
+
+    /* Draw cached mesh on hardware GPU and verify 256/256 color+depth match. */
+    const float clear_color[] = {0,0,0,0};
+    const D3D12_VIEWPORT viewport = {0,0,GEOMETRY_SIZE,GEOMETRY_SIZE,0,1};
+    const D3D12_RECT scissor = {0,0,GEOMETRY_SIZE,GEOMETRY_SIZE};
+    ID3D12CommandList* lists[] = {(ID3D12CommandList*)list};
+    if (ok) {
+        port_rt_require(allocator->lpVtbl->Reset(allocator));
+        port_rt_require(list->lpVtbl->Reset(list, allocator, NULL));
+        port_mesh_cache_flush_copies(list);
+        list->lpVtbl->SetGraphicsRootSignature(list, root);
+        list->lpVtbl->SetPipelineState(list, pipeline);
+        list->lpVtbl->IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->lpVtbl->RSSetViewports(list, 1, &viewport);
+        list->lpVtbl->RSSetScissorRects(list, 1, &scissor);
+        D3D12_VERTEX_BUFFER_VIEW cvbv = { e1->vb_gpu_va, e1->vb_bytes, (UINT)stride_slots * sizeof(VPSlot) };
+        D3D12_INDEX_BUFFER_VIEW cibv = { e1->ib_gpu_va, e1->ib_bytes, DXGI_FORMAT_R16_UINT };
+        list->lpVtbl->IASetVertexBuffers(list, 0, 1, &cvbv);
+        list->lpVtbl->IASetIndexBuffer(list, &cibv);
+        list->lpVtbl->OMSetRenderTargets(list, 1, &color->handle, FALSE, &depth->handle);
+        list->lpVtbl->ClearRenderTargetView(list, color->handle, clear_color, 0, NULL);
+        list->lpVtbl->ClearDepthStencilView(list, depth->handle, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, NULL);
+        list->lpVtbl->DrawIndexedInstanced(list, GEOMETRY_REFERENCES, 1, 0, 0, 0);
+        port_geometry_copy(color, 1, readback);
+        port_geometry_copy(depth, 1, readback);
+        port_rt_require(list->lpVtbl->Close(list));
+        port_execute_render_list(lists);
+        const u64 t = port_queue_cover_tail();
+        port_mesh_cache_stamp_used(t);
+        wait_for_gpu();
+        port_mesh_cache_begin_parity(s_d3d.vp_parity);
+
+        const u8* got = NULL;
+        D3D12_RANGE range = {0, (SIZE_T)(depth->copy[1].Offset + GEOMETRY_SIZE * depth->copy[1].Footprint.RowPitch)};
+        D3D12_RANGE no_writes = {0, 0};
+        port_rt_require(readback->lpVtbl->Map(readback, 0, &range, (void**)&got));
+        unsigned mm = 0;
+        for (unsigned y = 0; y < GEOMETRY_SIZE; ++y) {
+            for (unsigned x = 0; x < GEOMETRY_SIZE; ++x) {
+                const u8* r_c = ref_bytes + color->copy[0].Offset + y * color->copy[0].Footprint.RowPitch + x * 4;
+                const u8* r_z = ref_bytes + depth->copy[0].Offset + y * depth->copy[0].Footprint.RowPitch + x * 4;
+                const u8* c_c = got + color->copy[1].Offset + y * color->copy[1].Footprint.RowPitch + x * 4;
+                const u8* c_z = got + depth->copy[1].Offset + y * depth->copy[1].Footprint.RowPitch + x * 4;
+                mm += memcmp(r_c, c_c, 4) != 0 || memcmp(r_z, c_z, 4) != 0;
+            }
+        }
+        readback->lpVtbl->Unmap(readback, 0, &no_writes);
+        ok &= (mm == 0);
+    }
+
+    /* 2. Repeat lookup on untouched memory -> hit with 0 copies. */
+    PortMeshEntry* e2 = port_mesh_cache_lookup(&key, hash);
+    ok &= (e2 == e1 && s_mesh_cache.hits == 1 && s_mesh_cache.copy_count == 0);
+
+    /* 3. Modify foreground triangle vertex color (green -> blue): WriteWatch must invalidate! */
+    for (unsigned point = 4; point < 7; ++point) {
+        const u32 ea = local_base + state->vertex_attribs[7].offset + point * state->vertex_attribs[7].stride;
+        const float blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            u32 bits;
+            memcpy(&bits, &blue[lane], sizeof(bits));
+            u8* dst = vm_base + ea + 4 * lane;
+            for (unsigned byte = 0; byte < 4; ++byte)
+                dst[byte] = (u8)(bits >> (8 * (3 - byte)));
+        }
+    }
+    ok &= (port_mesh_cache_lookup(&key, hash) == NULL && s_mesh_cache.ww_invalidations == 1);
+    PortMeshEntry* e3 = port_mesh_cache_build(&key, hash, state, geometry_inputs);
+    ok &= (e3 != NULL);
+    if (ok) {
+        port_rt_require(allocator->lpVtbl->Reset(allocator));
+        port_rt_require(list->lpVtbl->Reset(list, allocator, NULL));
+        port_mesh_cache_flush_copies(list);
+        list->lpVtbl->SetGraphicsRootSignature(list, root);
+        list->lpVtbl->SetPipelineState(list, pipeline);
+        list->lpVtbl->IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->lpVtbl->RSSetViewports(list, 1, &viewport);
+        list->lpVtbl->RSSetScissorRects(list, 1, &scissor);
+        D3D12_VERTEX_BUFFER_VIEW cvbv = { e3->vb_gpu_va, e3->vb_bytes, (UINT)stride_slots * sizeof(VPSlot) };
+        D3D12_INDEX_BUFFER_VIEW cibv = { e3->ib_gpu_va, e3->ib_bytes, DXGI_FORMAT_R16_UINT };
+        list->lpVtbl->IASetVertexBuffers(list, 0, 1, &cvbv);
+        list->lpVtbl->IASetIndexBuffer(list, &cibv);
+        list->lpVtbl->OMSetRenderTargets(list, 1, &color->handle, FALSE, &depth->handle);
+        list->lpVtbl->ClearRenderTargetView(list, color->handle, clear_color, 0, NULL);
+        list->lpVtbl->ClearDepthStencilView(list, depth->handle, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, NULL);
+        list->lpVtbl->DrawIndexedInstanced(list, GEOMETRY_REFERENCES, 1, 0, 0, 0);
+        port_geometry_copy(color, 1, readback);
+        port_rt_require(list->lpVtbl->Close(list));
+        port_execute_render_list(lists);
+        const u64 t = port_queue_cover_tail();
+        port_mesh_cache_stamp_used(t);
+        wait_for_gpu();
+        port_mesh_cache_begin_parity(s_d3d.vp_parity);
+
+        const u8* got = NULL;
+        D3D12_RANGE range = {0, (SIZE_T)(color->copy[1].Offset + GEOMETRY_SIZE * color->copy[1].Footprint.RowPitch)};
+        D3D12_RANGE no_writes = {0, 0};
+        port_rt_require(readback->lpVtbl->Map(readback, 0, &range, (void**)&got));
+        unsigned blue_px = 0, green_px = 0;
+        for (unsigned y = 0; y < GEOMETRY_SIZE; ++y) {
+            for (unsigned x = 0; x < GEOMETRY_SIZE; ++x) {
+                const u8* c = got + color->copy[1].Offset + y * color->copy[1].Footprint.RowPitch + x * 4;
+                if (c[2] == 255 && c[1] == 0) ++blue_px;
+                if (c[1] == 255) ++green_px;
+            }
+        }
+        readback->lpVtbl->Unmap(readback, 0, &no_writes);
+        ok &= (blue_px == 32 && green_px == 0);
+    }
+
+    /* 4. Modify 2 bytes of guest index buffer: WriteWatch must invalidate! */
+    guest_indices[0] = 0;
+    guest_indices[1] = 1;
+    ok &= (port_mesh_cache_lookup(&key, hash) == NULL && s_mesh_cache.ww_invalidations == 2);
+
+    /* 5. MAIN memory IO-map generation invalidation. */
+    const u32 main_io = 0x03500000u, main_ea_a = 0x29000000u, main_ea_b = 0x29100000u;
+    if (cellGcmMapEaIoAddress(main_ea_a, main_io, 0x100000u) == 0) {
+        memcpy(vm_base + main_ea_a, vm_base + local_base + 0x36000u, 7 * 48);
+        state->vertex_attribs[0].offset = 0x80000000u | main_io;
+        PortMeshKey mkey;
+        ok &= port_mesh_build_key(&mkey, state, 0, GEOMETRY_REFERENCES, local_base, geometry_inputs, stride_slots);
+        const u64 mhash = port_mesh_key_hash(&mkey);
+        PortMeshEntry* me = port_mesh_cache_build(&mkey, mhash, state, geometry_inputs);
+        ok &= (me != NULL && me->has_main == 1);
+        ok &= (port_mesh_cache_lookup(&mkey, mhash) == me && s_mesh_cache.hits == 2);
+        cellGcmUnmapIoAddress(main_io);
+        ok &= (cellGcmMapEaIoAddress(main_ea_b, main_io, 0x100000u) == 0);
+        ok &= (port_mesh_cache_lookup(&mkey, mhash) == NULL && s_mesh_cache.iomap_invalidations == 1);
+        cellGcmUnmapIoAddress(main_io);
+    } else {
+        ok = 0;
+    }
+
+    fprintf(stderr, "[compat-check] mesh cache GPU hits=%llu misses=%llu ww_inv=%llu io_inv=%llu %s\n",
+            (unsigned long long)s_mesh_cache.hits, (unsigned long long)s_mesh_cache.misses,
+            (unsigned long long)s_mesh_cache.ww_invalidations,
+            (unsigned long long)s_mesh_cache.iomap_invalidations,
+            ok ? "PASS" : "FAIL");
+    port_mesh_cache_shutdown();
+    s_mesh_cache.mode = prev_mode;
+    free(state);
+    return ok;
+}
+
 int port_check_indexed_geometry_gpu(void)
 {
     if (s_d3d.device) return 2;
@@ -355,12 +558,6 @@ int port_check_indexed_geometry_gpu(void)
     port_execute_render_list(lists);
     wait_for_gpu();
 
-    if (info) {
-        UINT64 errors = info->lpVtbl->GetNumStoredMessages(info);
-        fprintf(stderr, "[compat-check] indexed GPU validation errors=%llu\n", (unsigned long long)errors);
-        fixture_ok &= errors == 0;
-        info->lpVtbl->Release(info);
-    }
     const u8* bytes = NULL;
     D3D12_RANGE range = {0,(SIZE_T)size};
     port_rt_require(readback->lpVtbl->Map(readback,0,&range,(void**)&bytes));
@@ -379,7 +576,19 @@ int port_check_indexed_geometry_gpu(void)
             background += rgba[3] == 0 && value == 1.0f;
         }
     }
+    u8* ref_copy = (u8*)malloc((size_t)size);
+    if (!ref_copy) abort();
+    memcpy(ref_copy, bytes, (size_t)size);
     readback->lpVtbl->Unmap(readback,0,&no_reads);
+    fixture_ok &= port_check_mesh_cache_gpu(allocator, list, root, pipeline, &geometry_inputs,
+                                            &color, &depth, readback, ref_copy);
+    free(ref_copy);
+    if (info) {
+        UINT64 errors = info->lpVtbl->GetNumStoredMessages(info);
+        fprintf(stderr, "[compat-check] indexed GPU validation errors=%llu\n", (unsigned long long)errors);
+        fixture_ok &= errors == 0;
+        info->lpVtbl->Release(info);
+    }
     int ok = fixture_ok && !mismatches && foreground && far_surface && background;
     fprintf(stderr,"[compat-check] indexed GPU color/depth pixels=%u mismatches=%u near=%u far=%u background=%u fixture=%d %s\n",
             GEOMETRY_SIZE*GEOMETRY_SIZE,mismatches,foreground,far_surface,background,

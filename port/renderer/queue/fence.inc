@@ -15,6 +15,11 @@ static u32 port_async_label_ea;
 static u32 port_async_label_val;
 static void port_stamp_retired_rts(u64 ticket);
 static void port_texture_stamp_used(u64 ticket);
+static void port_mesh_cache_stamp_used(u64 ticket);
+static void port_mesh_cache_begin_parity(u32 parity);
+static void port_mesh_cache_flush_copies(ID3D12GraphicsCommandList* list);
+static void port_mesh_cache_shutdown(void);
+static void port_mesh_cache_emit_stats(void);
 
 static int port_async_1d70_enabled(void)
 {
@@ -170,6 +175,7 @@ static void move_to_next_frame(int presented)
     port_parity_ticket[submitted_parity] = ticket;
     port_stamp_retired_rts(ticket);
     port_texture_stamp_used(ticket);
+    port_mesh_cache_stamp_used(ticket);
     if (port_async_batch) {
         if (!port_async_labels_enqueue(s_d3d.fence, ticket, port_async_label_ea, port_async_label_val)) {
             port_queue_check(port_wait_queue_ticket(ticket, PORT_WAIT_COMPLETION),
@@ -179,6 +185,7 @@ static void move_to_next_frame(int presented)
         /* Wait only for the OTHER parity (submission N-1) before the FIFO
          * writes submission N+1 into it; submission N stays in flight on GPU. */
         port_wait_parity(next_parity, PORT_WAIT_SHARED_REUSE);
+        port_mesh_cache_begin_parity(next_parity);
         return;
     }
     s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
@@ -187,6 +194,7 @@ static void move_to_next_frame(int presented)
                      "acquire back buffer");
     if (presented)
         port_wait_parity(next_parity, PORT_WAIT_SHARED_REUSE);
+    port_mesh_cache_begin_parity(next_parity);
 }
 
 static void port_emit_queue_stats(void)
@@ -208,5 +216,6 @@ static void port_emit_queue_stats(void)
     }
     fprintf(stderr, "[queue-consumers] buckets=%u\n", buckets);
     port_queue_gpu_profile_emit();
+    port_mesh_cache_emit_stats();
     memset(port_queue_waits, 0, sizeof(port_queue_waits));
 }

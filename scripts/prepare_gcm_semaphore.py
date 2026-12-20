@@ -22,6 +22,30 @@ static u32 s_sema_resume_arg;
 static int s_sema_waiting;
 static u32 s_sema_offset = 0;
 static u32 s_be_sema_offset = 0;''')
+    replace('static void populate_offset_table(u32 ea, u32 io, u32 size)', '''static volatile LONG64 port_io_map_gen = 1;
+
+unsigned long long port_gcm_io_map_generation(void)
+{
+    return (unsigned long long)InterlockedCompareExchange64(&port_io_map_gen, 0, 0);
+}
+
+static void populate_offset_table(u32 ea, u32 io, u32 size)''')
+    replace('''        s_io_address_table[ea_page + i] = (u16)(io_page + i);
+        s_ea_address_table[io_page + i] = (u16)(ea_page + i);
+    }
+}''', '''        s_io_address_table[ea_page + i] = (u16)(io_page + i);
+        s_ea_address_table[io_page + i] = (u16)(ea_page + i);
+    }
+    InterlockedIncrement64(&port_io_map_gen);
+}''')
+    replace('''        s_io_address_table[ea_page + i] = 0xFFFF;
+        s_ea_address_table[io_page + i] = 0xFFFF;
+    }
+}''', '''        s_io_address_table[ea_page + i] = 0xFFFF;
+        s_ea_address_table[io_page + i] = 0xFFFF;
+    }
+    InterlockedIncrement64(&port_io_map_gen);
+}''')
     wait_function = 'void cellGcm_fifo_kick_wait(unsigned ms)'
     replace(wait_function, '#include "rsx/fifo/semaphore_wake.inc"\n\n' + wait_function)
     notification = '    if(!size || !s_gcm_kick_ev) return;'
@@ -59,7 +83,9 @@ static void port_sema_reset(void)
             '''            int port_flip_boundary = 0;
             for (u32 i = s_sema_resume_arg; i < count; i++) {''')
     insert = '                /* GCM_SET_USER_COMMAND is method 0xEB00'
-    replace(insert, '''                if (subch == 0 && m == 0x64u) {
+    replace(insert, '''                if (!(subch == 0 && m == NV4097_DRAW_INDEX_ARRAY))
+                    port_renderer_flush_pending_indexed();
+                if (subch == 0 && m == 0x64u) {
                     s_sema_offset = vm_read32(dea);
                     continue;
                 }
@@ -108,4 +134,6 @@ static void port_sema_reset(void)
             }
             s_sema_resume_arg = 0;
 ''' + tail)
+    replace('    /* Walker watchdog.',
+            '    port_renderer_flush_pending_indexed();\n\n    /* Walker watchdog.')
     return text

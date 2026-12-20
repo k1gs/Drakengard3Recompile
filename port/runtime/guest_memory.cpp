@@ -18,11 +18,56 @@ namespace
 // Textures can overlap and different cache entries can describe the same bytes.
 // Remember a write after Windows clears its bit, so every such entry sees it.
 constexpr uint64_t address_limit = UINT64_C(1) << 32;
+constexpr size_t page_size = 4096;
 constexpr size_t region_size = 64 * 1024;
 constexpr size_t query_pages = 1024;
+uint64_t page_writes[address_limit / page_size];
 uint64_t region_writes[address_limit / region_size];
 uint64_t latest_write = 1;
 DWORD watched_page_size;
+
+bool drain_write_watch(uint32_t ea, size_t bytes)
+{
+    if (watched_page_size != page_size || !bytes || bytes > address_limit - ea)
+        return false;
+
+    const uint64_t end = uint64_t(ea) + bytes;
+    const uint64_t page_mask = uint64_t(page_size) - 1;
+    const uint64_t page_end = (end + page_mask) & ~page_mask;
+    static void *written[query_pages];
+    for (uint64_t page = ea & ~page_mask; page < page_end;)
+    {
+        const size_t length = static_cast<size_t>(
+            std::min<uint64_t>(page_end - page, query_pages * page_size));
+        ULONG_PTR count = query_pages;
+        DWORD granularity = 0;
+        // Read and reset atomically, with room for every page in this range.
+        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, vm_base + page, length, written, &count,
+                          &granularity) != 0 || granularity != page_size)
+        {
+            watched_page_size = 0;
+            std::fprintf(stderr, "[write-watch] write tracking unavailable; falling back\n");
+            return false;
+        }
+        if (count)
+        {
+            if (++latest_write == 0)
+            {
+                watched_page_size = 0;
+                return false;
+            }
+            for (ULONG_PTR i = 0; i < count; ++i)
+            {
+                const size_t offset = static_cast<size_t>(static_cast<uint8_t *>(written[i]) - vm_base);
+                const size_t pg = offset / page_size;
+                page_writes[pg] = latest_write;
+                region_writes[offset / region_size] = latest_write;
+            }
+        }
+        page += length;
+    }
+    return true;
+}
 }
 
 // The D3D12 submission thread is the only reader/resetter of these write bits.
@@ -30,45 +75,29 @@ DWORD watched_page_size;
 // Zero requests an exact byte comparison instead.
 extern "C" uint64_t port_texture_source_version(uint32_t ea, size_t bytes)
 {
-    if (!watched_page_size || bytes < region_size || bytes > address_limit - ea)
+    if (bytes < region_size || !drain_write_watch(ea, bytes))
         return 0;
 
     const uint64_t end = uint64_t(ea) + bytes;
-    const uint64_t page_mask = uint64_t(watched_page_size) - 1;
-    const uint64_t page_end = (end + page_mask) & ~page_mask;
-    static void *written[query_pages];
-    for (uint64_t page = ea & ~page_mask; page < page_end;)
-    {
-        const size_t length = static_cast<size_t>(
-            std::min<uint64_t>(page_end - page, query_pages * watched_page_size));
-        ULONG_PTR count = query_pages;
-        DWORD granularity = 0;
-        // Read and reset atomically, with room for every page in this range.
-        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, vm_base + page, length, written, &count,
-                          &granularity) != 0 || granularity != watched_page_size)
-        {
-            watched_page_size = 0;
-            std::fprintf(stderr, "[texture-cache] write tracking unavailable; comparing source bytes\n");
-            return 0;
-        }
-        if (count)
-        {
-            if (++latest_write == 0)
-            {
-                watched_page_size = 0;
-                return 0;
-            }
-            for (ULONG_PTR i = 0; i < count; ++i)
-            {
-                const auto offset = static_cast<uint8_t *>(written[i]) - vm_base;
-                region_writes[offset / region_size] = latest_write;
-            }
-        }
-        page += length;
-    }
     uint64_t version = 1;
     for (size_t i = ea / region_size; i <= (end - 1) / region_size; ++i)
         version = (std::max)(version, region_writes[i]);
+    return version;
+}
+
+// Unified 4 KiB page version for vertex/index caches sharing the same write-watch
+// state as textures. Any overlap with textures or other cached buffers is preserved.
+extern "C" uint64_t port_guest_range_version(uint32_t ea, size_t bytes)
+{
+    if (!drain_write_watch(ea, bytes))
+        return 0;
+
+    const uint64_t end = uint64_t(ea) + bytes;
+    uint64_t version = 1;
+    const size_t first_page = ea / page_size;
+    const size_t last_page = static_cast<size_t>((end - 1) / page_size);
+    for (size_t p = first_page; p <= last_page; ++p)
+        version = (std::max)(version, page_writes[p]);
     return version;
 }
 

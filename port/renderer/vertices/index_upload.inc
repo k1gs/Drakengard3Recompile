@@ -150,6 +150,11 @@ static void port_record_geometry(D3D12DrawRecord* draw, u32 byte_offset, u32 cou
     draw->vertex_count = count;
     draw->first_index = byte_offset / PORT_VP_VERTEX_BYTES;
     draw->index_count = indexed ? count : 0;
+    draw->cached_vb_va = 0;
+    draw->cached_ib_va = 0;
+    draw->cached_vb_bytes = 0;
+    draw->cached_ib_bytes = 0;
+    draw->cached_ib_r16 = 0;
 }
 
 static void port_write_identity_indices(u32 first, u32 count)

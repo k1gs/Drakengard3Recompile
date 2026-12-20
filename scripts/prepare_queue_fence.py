@@ -86,6 +86,7 @@ static void render_frame(void)
                         '    s_present_this_frame=1;\n    port_wait_for_tail(PORT_WAIT_COMPLETION);')
     text = replace_once(text, '        s_present_this_frame = has_display;\n        render_frame();',
                         '        s_present_this_frame = has_display;\n'
+                        '        port_renderer_flush_pending_indexed();\n'
                         '        const PortQueueCause previous = port_queue_cause;\n'
                         '        port_queue_cause = PORT_QUEUE_PRESENT;\n'
                         '        render_frame();\n        port_queue_cause = previous;')
@@ -102,11 +103,12 @@ static void render_frame(void)
     text = replace_once(
         text,
         '    port_queue_gpu_profile_release();',
-        '    port_async_labels_shutdown();\n    port_queue_gpu_profile_release();',
+        '    port_mesh_cache_shutdown();\n    port_async_labels_shutdown();\n    port_queue_gpu_profile_release();',
     )
     return text + '''
 void port_renderer_submit_for(PortQueueCause cause)
 {
+    port_renderer_flush_pending_indexed();
     const PortQueueCause previous = port_queue_cause;
     port_queue_cause = cause;
     port_renderer_submit_pending();
@@ -115,6 +117,7 @@ void port_renderer_submit_for(PortQueueCause cause)
 
 void port_renderer_submit_1d70(unsigned int guest_ea, unsigned int value)
 {
+    port_renderer_flush_pending_indexed();
     if (!s_d3d.initialized || !s_d3d.device || !s_d3d.fence) {
         port_async_label_publish_now(guest_ea, value);
         return;
