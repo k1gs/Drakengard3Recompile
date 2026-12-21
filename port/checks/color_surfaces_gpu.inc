@@ -18,7 +18,7 @@ int port_check_color_surfaces_gpu(void)
     enum { REMAPS=32, OUTPUTS=4+REMAPS*2 };
     u32 controls[REMAPS];u8 expected_remap[REMAPS][4];unsigned cases=0;
     /* Independent oracle: source lanes A,R,G,B of a GPU-written pixel.
-     * Cover every permutation, broadcasts, constants, mixed ops and unset. */
+     * Cover every permutation, broadcasts, constants, mixed ops and explicit zero. */
     const u8 argb[4]={255,64,128,191};
     for(unsigned a=0;a<4;a++)for(unsigned r=0;r<4;r++)
     for(unsigned g=0;g<4;g++)for(unsigned b=0;b<4;b++) {
@@ -36,7 +36,7 @@ int port_check_color_surfaces_gpu(void)
     controls[cases]=0xA1E4;
     expected_remap[cases][0]=0;expected_remap[cases][1]=128;
     expected_remap[cases][2]=191;expected_remap[cases++][3]=255;
-    controls[cases]=0;memcpy(expected_remap[cases++],(const u8[]){64,128,191,255},4);
+    controls[cases]=0;memset(expected_remap[cases++],0,4);
     if(cases!=REMAPS)return 2;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[5];UINT rows=0;UINT64 total=0;
 #define COLOR_GPU_TRY(call) do {hr=(call);if(FAILED(hr))goto cleanup;} while(0)
@@ -129,6 +129,7 @@ int port_check_color_surfaces_gpu(void)
         D3D12DrawRecord sample={0};sample.tex[0].set=1;sample.tex[0].raw=i<2?0x10000:0x20000;
         sample.tex[0].off=recorded.color[i].address;sample.tex[0].w=sample.tex[0].h=16;sample.tex[0].fmt=0xA5;
         sample.tex[0].source_pitch=recorded.color[i].pitch;
+        sample.tex[0].ctrl1=0xaae4u;
         port_resolve_texture_unit(&sample,i,0);
         if(sample.tex_rt[0]!=slots[i])goto cleanup;
     }

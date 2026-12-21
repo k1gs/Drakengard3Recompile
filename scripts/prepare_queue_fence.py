@@ -192,6 +192,80 @@ static void render_frame(void)
     )
     text = replace_once(
         text,
+        '    int uses_c03;\n} VPVSEntry;',
+        '''    int uses_c03;
+    struct { u16 lo, cnt; } const_runs[16];
+    u8 const_run_count;
+    u8 const_indirect;
+} VPVSEntry;
+
+static void port_vp_analyze_consts(const char* hlsl, VPVSEntry* ve)
+{
+    ve->const_run_count = 0;
+    ve->const_indirect = 0;
+    if (!hlsl) { ve->const_indirect = 1; return; }
+    u64 mask[8] = {0};
+    const char* p = hlsl;
+    while ((p = strstr(p, "vp_c[")) != NULL) {
+        /* Skip the cbuffer declaration itself: float4 vp_c[512]; */
+        if (p >= hlsl + 7 && memcmp(p - 7, "float4 ", 7) == 0) {
+            p += 5;
+            continue;
+        }
+        p += 5;
+        if (*p < '0' || *p > '9') { ve->const_indirect = 1; return; }
+        unsigned idx = 0;
+        while (*p >= '0' && *p <= '9') {
+            idx = idx * 10u + (unsigned)(*p - '0');
+            if (idx >= RSX_MAX_VERTEX_CONSTANTS) { ve->const_indirect = 1; return; }
+            ++p;
+        }
+        if (*p != ']') { ve->const_indirect = 1; return; }
+        mask[idx >> 6] |= 1ull << (idx & 63u);
+    }
+    unsigned runs = 0, i = 0;
+    while (i < RSX_MAX_VERTEX_CONSTANTS) {
+        if (!(mask[i >> 6] & (1ull << (i & 63u)))) { ++i; continue; }
+        unsigned lo = i;
+        while (i < RSX_MAX_VERTEX_CONSTANTS && (mask[i >> 6] & (1ull << (i & 63u)))) ++i;
+        if (runs >= 16u) { ve->const_indirect = 1; ve->const_run_count = 0; return; }
+        ve->const_runs[runs].lo = (u16)lo;
+        ve->const_runs[runs].cnt = (u16)(i - lo);
+        ++runs;
+    }
+    ve->const_run_count = (u8)runs;
+}''',
+    )
+    text = replace_once(
+        text,
+        '    s_d3d.vp_vs[slot].uses_c03 =\n'
+        '        (strstr(hlsl, "vp_c[0]") || strstr(hlsl, "vp_c[1]") ||\n'
+        '         strstr(hlsl, "vp_c[2]") || strstr(hlsl, "vp_c[3]")) ? 1 : 0;',
+        '    s_d3d.vp_vs[slot].uses_c03 =\n'
+        '        (strstr(hlsl, "vp_c[0]") || strstr(hlsl, "vp_c[1]") ||\n'
+        '         strstr(hlsl, "vp_c[2]") || strstr(hlsl, "vp_c[3]")) ? 1 : 0;\n'
+        '    port_vp_analyze_consts(hlsl, &s_d3d.vp_vs[slot]);',
+    )
+    text = replace_once(
+        text,
+        '    char* dst = (char*)s_d3d.vp_cb_mapped\n'
+        '        + ((u64)s_d3d.vp_parity * MAX_DRAWS + slot) * VP_CB_STRIDE;\n'
+        '    memcpy(dst, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);',
+        '    char* dst = (char*)s_d3d.vp_cb_mapped\n'
+        '        + ((u64)s_d3d.vp_parity * MAX_DRAWS + slot) * VP_CB_STRIDE;\n'
+        '    if (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && !s_d3d.vp_vs[vs_idx].const_indirect) {\n'
+        '        const VPVSEntry* ve = &s_d3d.vp_vs[vs_idx];\n'
+        '        for (unsigned ri = 0; ri < ve->const_run_count; ++ri) {\n'
+        '            const size_t off = (size_t)ve->const_runs[ri].lo * 16u;\n'
+        '            const size_t len = (size_t)ve->const_runs[ri].cnt * 16u;\n'
+        '            memcpy(dst + off, (const char*)st->vertex_constants + off, len);\n'
+        '        }\n'
+        '    } else {\n'
+        '        memcpy(dst, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);\n'
+        '    }',
+    )
+    text = replace_once(
+        text,
         '    port_queue_gpu_profile_release();',
         '    port_mesh_cache_shutdown();\n    port_async_labels_shutdown();\n    port_queue_gpu_profile_release();',
     )
