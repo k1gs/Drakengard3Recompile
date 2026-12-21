@@ -2,7 +2,7 @@
  * its offsets and FIFO batch boundaries. Within each reservation we pack the
  * actual vertex snapshots at the front and write one index per reference to
  * a separate, equally long stream. Both regions retire with the same fence. */
-enum { PORT_VP_VERTEX_BYTES = 16 * 4 * sizeof(float), PORT_VP_PARITIES = 2 };
+enum { PORT_VP_VERTEX_BYTES = 16 * 4 * sizeof(float), PORT_VP_PARITIES = 4 };
 static u64 port_mixed_identity_indices;
 
 typedef struct {

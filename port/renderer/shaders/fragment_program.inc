@@ -19,8 +19,7 @@ static int port_collect_guest_fp(const u8* ucode,u32 bytes,float* out)
         }
         abort();
     }
-    memset(out,0,PORT_FP_CONSTANT_CAPACITY*16);
-    memcpy(out,block.values,(size_t)count*16);
+    if(count>0) memcpy(out,block.values,(size_t)count*16);
     return count;
 }
 static int port_decompile_guest_fp(const u8* ucode,u32 bytes,int exp32,u32 cube_mask,char* out,u32 size)

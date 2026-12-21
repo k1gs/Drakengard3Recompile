@@ -99,11 +99,73 @@ static void port_emit_texture_perf_window(void)
     s_port_texture_evictions=0;
 }
 
+/* Within-batch prepass memoization + scoped 4 MiB WriteWatch pass:
+ * avoids recomputing port_mip_chain and re-entering GetWriteWatch when the
+ * same texture is bound repeatedly across draws of one render_frame() batch. */
+extern void port_write_watch_begin_pass(void);
+extern void port_write_watch_end_pass(void);
+#define PORT_TEX_PREPASS_MEMO_SLOTS 1024u
+typedef struct {
+    u64 epoch;
+    u32 off, w, h, fmt, mips, pitch;
+    u8 cube;
+    int slot;
+} PortTexPrepassMemo;
+static PortTexPrepassMemo s_port_tex_prepass_memo[PORT_TEX_PREPASS_MEMO_SLOTS];
+static u64 s_port_tex_prepass_clock;
+static u64 s_port_tex_active_prepass;
+
+static void port_tex_prepass_begin(void)
+{
+    if (++s_port_tex_prepass_clock == 0) {
+        memset(s_port_tex_prepass_memo, 0, sizeof(s_port_tex_prepass_memo));
+        s_port_tex_prepass_clock = 1;
+    }
+    s_port_tex_active_prepass = s_port_tex_prepass_clock;
+    port_write_watch_begin_pass();
+}
+
+static void port_tex_prepass_end(void)
+{
+    s_port_tex_active_prepass = 0;
+    port_write_watch_end_pass();
+}
+
+static u32 port_tex_prepass_hash(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips, u32 pitch)
+{
+    u32 x = off ^ (w * 0x9E3779B1u) ^ (h * 0x85EBCA77u) ^ (fmt * 0xC2B2AE3Du) ^
+            (mips * 0x27D4EB2Fu) ^ (pitch * 0x165667B1u) ^ (cube ? 0x517CC1B7u : 0u);
+    x ^= x >> 16;
+    return x & (PORT_TEX_PREPASS_MEMO_SLOTS - 1u);
+}
+
 static int vp_upload_tex_slot(u32 off,u32 w,u32 h,u32 fmt,int cube,u32 mips,u32 source_pitch)
 {
     extern uint8_t* vm_base;
     if(!off || !w || !h || !vm_base || !s_d3d.device || !s_d3d.cmd_list) return -1;
     if(w>D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || h>D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) return -1;
+    static int nocache=-1;
+    if(nocache<0) nocache=getenv("TEX_NOCACHE")?atoi(getenv("TEX_NOCACHE")):0;
+    const u32 pm_idx = s_port_tex_active_prepass && !nocache
+        ? port_tex_prepass_hash(off, w, h, fmt, cube, mips, source_pitch) : 0u;
+    if (s_port_tex_active_prepass && !nocache) {
+        const PortTexPrepassMemo* pm = &s_port_tex_prepass_memo[pm_idx];
+        if (pm->epoch == s_port_tex_active_prepass && pm->off == off && pm->w == w &&
+            pm->h == h && pm->fmt == fmt && pm->cube == (u8)(cube ? 1 : 0) &&
+            pm->mips == mips && pm->pitch == source_pitch &&
+            pm->slot >= 0 && (unsigned)pm->slot < s_d3d.vp_tex_capacity &&
+            s_d3d.vp_tex[pm->slot].res && s_d3d.vp_tex[pm->slot].used) {
+            VPTexSlot* c = &s_d3d.vp_tex[pm->slot];
+            if (port_texture_profile_on()) {
+                ++s_port_texture_profile.search_calls;
+                ++s_port_texture_profile.hits;
+                ++s_port_texture_profile.repeats;
+                ++s_port_texture_profile.watch_hits;
+            }
+            port_texture_touch(c);
+            return pm->slot;
+        }
+    }
     rsx_tex_level levels[RSX_MAX_TEXTURE_LEVELS];
     u32 stride=0;
     u32 count=port_mip_chain(fmt,w,h,mips,source_pitch,levels,&stride,cube);
@@ -115,8 +177,6 @@ static int vp_upload_tex_slot(u32 off,u32 w,u32 h,u32 fmt,int cube,u32 mips,u32 
     u64 span=(u64)(faces-1)*stride+chain_bytes;
     if((u64)off+span>0x100000000ull || span>SIZE_MAX) return -1;
     u32 pitch=(fmt&0x20u)?levels[0].tl.row_bytes:0;
-    static int nocache=-1;
-    if(nocache<0) nocache=getenv("TEX_NOCACHE")?atoi(getenv("TEX_NOCACHE")):0;
     const int profile = port_texture_profile_on();
     const double lookup_started = profile ? perf_now() : 0.0;
     // Observe memory before checking or capturing bytes. A write during the
@@ -155,6 +215,11 @@ static int vp_upload_tex_slot(u32 off,u32 w,u32 h,u32 fmt,int cube,u32 mips,u32 
             }
             c->used = 1;
             port_texture_touch(c);
+            if (s_port_tex_active_prepass && !nocache) {
+                s_port_tex_prepass_memo[pm_idx] = (PortTexPrepassMemo){
+                    s_port_tex_active_prepass, off, w, h, fmt, mips, source_pitch, (u8)(cube ? 1 : 0), i
+                };
+            }
             return i;
         }
         /* A descriptor already recorded in this batch keeps its old resource. */
@@ -205,6 +270,7 @@ static int vp_upload_tex_slot(u32 off,u32 w,u32 h,u32 fmt,int cube,u32 mips,u32 
             return -1;
         }
         resource_bytes = texture_allocation.SizeInBytes + buffer_allocation.SizeInBytes;
+        t->srv_uid = port_next_srv_uid();
     }
     u8* snapshot=(u8*)realloc(t->source_bytes,(size_t)span);
     if(!snapshot) {fprintf(stderr,"[mip-upload] source snapshot allocation failed\n");abort();}
@@ -248,6 +314,11 @@ static int vp_upload_tex_slot(u32 off,u32 w,u32 h,u32 fmt,int cube,u32 mips,u32 
     t->source_size=(size_t)span;t->used=1;port_texture_touch(t);
     t->source_version = version;
     port_texture_hash_insert(slot, key_hash);
+    if (s_port_tex_active_prepass && !nocache) {
+        s_port_tex_prepass_memo[pm_idx] = (PortTexPrepassMemo){
+            s_port_tex_active_prepass, off, w, h, fmt, mips, source_pitch, (u8)(cube ? 1 : 0), slot
+        };
+    }
     port_texture_trim(PORT_TEXTURE_CACHE_BYTES);
     static int trace=-1;static unsigned traces;
     if(trace<0) trace=getenv("PORT_MIP_TRACE")?1:0;
@@ -267,8 +338,8 @@ static int port_texture_fence_complete(ID3D12Fence* fence, UINT64 submitted)
 
 static void port_require_texture_fence(void)
 {
-    const u64 required = port_parity_ticket[s_d3d.vp_parity & 1]
-        ? port_parity_ticket[s_d3d.vp_parity & 1]
+    const u64 required = port_parity_ticket[s_d3d.vp_parity & (PORT_VP_PARITIES - 1)]
+        ? port_parity_ticket[s_d3d.vp_parity & (PORT_VP_PARITIES - 1)]
         : s_d3d.fence_values[s_d3d.frame_index];
     if (s_port_texture_retained_bytes &&
         !port_texture_fence_complete(s_d3d.fence, required)) {

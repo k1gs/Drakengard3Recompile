@@ -10,6 +10,94 @@ def once(text, old, new):
 
 
 def workload(text):
+    # O(1) 512-bucket hash index for the SPU workload registry (avoids ~100-entry
+    # linear scans on every synchronous jobchain job and async task dispatch).
+    reg_hash = '''static spu_workload_entry s_registry[SPU_WORKLOAD_MAX];
+static unsigned           s_registry_count = 0;
+#define PORT_SPU_REG_BUCKETS 512u
+static int                s_port_reg_buckets[PORT_SPU_REG_BUCKETS];
+static int                s_port_reg_next[SPU_WORKLOAD_MAX];
+static int                s_port_reg_ready = 0;
+
+static unsigned port_spu_reg_bucket(uint64_t fp)
+{
+    uint64_t x = fp ^ (fp >> 33);
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= (x >> 33);
+    return (unsigned)(x & (PORT_SPU_REG_BUCKETS - 1u));
+}
+
+static void port_spu_reg_init(void)
+{
+    if (s_port_reg_ready) return;
+    for (unsigned i = 0; i < PORT_SPU_REG_BUCKETS; i++)
+        s_port_reg_buckets[i] = -1;
+    s_port_reg_ready = 1;
+}
+
+static int port_spu_reg_lookup(uint64_t fp)
+{
+    if (!s_port_reg_ready) return -1;
+    for (int i = s_port_reg_buckets[port_spu_reg_bucket(fp)]; i >= 0; i = s_port_reg_next[i])
+        if (s_registry[i].fp == fp) return i;
+    return -1;
+}'''
+    text = once(text, '''static spu_workload_entry s_registry[SPU_WORKLOAD_MAX];
+static unsigned           s_registry_count = 0;''', reg_hash)
+    text = once(text, '''    s_registry[s_registry_count].fp       = fingerprint;
+    s_registry[s_registry_count].fn       = fn;
+    s_registry[s_registry_count].image_id = image_id;
+    s_registry[s_registry_count].name     = name;
+    s_registry_count++;''', '''    port_spu_reg_init();
+    unsigned slot = s_registry_count;
+    s_registry[slot].fp       = fingerprint;
+    s_registry[slot].fn       = fn;
+    s_registry[slot].image_id = image_id;
+    s_registry[slot].name     = name;
+    unsigned b = port_spu_reg_bucket(fingerprint);
+    s_port_reg_next[slot] = s_port_reg_buckets[b];
+    s_port_reg_buckets[b] = (int)slot;
+    s_registry_count++;''')
+    text = once(text, '''spu_lifted_entry_fn spu_workload_find(uint64_t fingerprint)
+{
+    for (unsigned i = 0; i < s_registry_count; i++)
+        if (s_registry[i].fp == fingerprint)
+            return s_registry[i].fn;
+    return NULL;
+}
+
+spu_lifted_entry_fn spu_workload_find_img(uint64_t fingerprint, int* image_id_out)
+{
+    for (unsigned i = 0; i < s_registry_count; i++)
+        if (s_registry[i].fp == fingerprint) {
+            if (image_id_out) *image_id_out = s_registry[i].image_id;
+            return s_registry[i].fn;
+        }
+    if (image_id_out) *image_id_out = 0;
+    return NULL;
+}''', '''spu_lifted_entry_fn spu_workload_find(uint64_t fingerprint)
+{
+    int i = port_spu_reg_lookup(fingerprint);
+    return i >= 0 ? s_registry[i].fn : NULL;
+}
+
+spu_lifted_entry_fn spu_workload_find_img(uint64_t fingerprint, int* image_id_out)
+{
+    int i = port_spu_reg_lookup(fingerprint);
+    if (i >= 0) {
+        if (image_id_out) *image_id_out = s_registry[i].image_id;
+        return s_registry[i].fn;
+    }
+    if (image_id_out) *image_id_out = 0;
+    return NULL;
+}''')
+    linear_scan = '''    for (unsigned i = 0; i < s_registry_count; i++)
+        if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }'''
+    if text.count(linear_scan) != 3:
+        raise ValueError(f'Expected 3 SPU registry linear scans, got {text.count(linear_scan)}')
+    text = text.replace(linear_scan, '''    { int _ri = port_spu_reg_lookup(fp);
+      if (_ri >= 0) { fn = s_registry[_ri].fn; image_id = s_registry[_ri].image_id; } }''')
+
     # A chain can run the same binary from many distinct job descriptors.
     # Validate the binary's current bytes before reusing its fingerprint.
     job_lookup = '''int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
@@ -425,16 +513,16 @@ def prepare_spurs(sdk, output):
         '    port_taskset_lock();\n    u32 free_slot = CELL_SPURS_MAX_TASK;')
     text = once(text, '        s_jobchains[i].run_count++;',
         '        s_jobchains[i].run_count++;\n'
-        '        if(getenv("PORT_JC_TRACE") && s_jobchains[i].run_count<=512)\n'
+        '        if(port_jc_trace_enabled() && s_jobchains[i].run_count<=512)\n'
         '            fprintf(stderr,"[JC] %s chain=%08X run=%d running=%ld entry=%08X cmd=%016llX\\n",\n'
         '                who,(u32)jc_ea,s_jobchains[i].run_count,(long)s_jobchains[i].running,\n'
         '                s_jobchains[i].entry_ea,(unsigned long long)vm_read64(s_jobchains[i].entry_ea));')
     text = once(text, '    s_jobchains[slot].running = 0;',
-        '    if(getenv("PORT_JC_TRACE")) fprintf(stderr,"[JC] worker end chain=%08X runs=%d\\n",\n'
+        '    if(port_jc_trace_enabled()) fprintf(stderr,"[JC] worker end chain=%08X runs=%d\\n",\n'
         '        s_jobchains[slot].jc_ea,s_jobchains[slot].run_count);\n'
         '    s_jobchains[slot].running = 0;')
     text = once(text, '                printf("[cellSpurs] chain 0x%08X: END after %d job(s)\\n", jc_ea, jobs);',
-        '                if(getenv("PORT_JC_TRACE")) fprintf(stderr,"[JC] END chain=%08X pc=%08X jobs=%d reread=%016llX\\n",\n'
+        '                if(port_jc_trace_enabled()) fprintf(stderr,"[JC] END chain=%08X pc=%08X jobs=%d reread=%016llX\\n",\n'
         '                    jc_ea,pc,jobs,(unsigned long long)vm_read64(pc));\n'
         '                if(port_jc_end_hook) port_jc_end_hook(jc_ea,pc);\n'
         '                if (ps3_log_verbose()) printf("[cellSpurs] chain 0x%08X: END after %d job(s)\\n", jc_ea, jobs);')

@@ -13,9 +13,12 @@ def prepare(text):
     once('    ID3D12DescriptorHeap* srv_heap;',
          '    ID3D12DescriptorHeap* draw_null_heap;\n'
          '    u8 draw_null_views[SRV_HEAP_SIZE - DRAW_SRV_BASE];\n'
+         '    struct { u64 uid; UINT mapping; u32 format; u16 levels; u8 cube; } draw_real_views[SRV_HEAP_SIZE - DRAW_SRV_BASE];\n'
          '    ID3D12DescriptorHeap* srv_heap;')
     once('static D3D12State s_d3d;', '''static D3D12State s_d3d;
-static void port_reset_draw_null_views(ID3D12DescriptorHeap* heap);''')
+static void port_reset_draw_null_views(ID3D12DescriptorHeap* heap);
+static inline u64 port_next_srv_uid(void);
+static void srv_write_known(u32 heap_slot, ID3D12Resource* res, u64 srv_uid, UINT known_mips, DXGI_FORMAT fmt, UINT mapping, int cube);''')
     once('                D3D12_SHADER_RESOURCE_VIEW_DESC nv = {0};',
          '                port_reset_draw_null_views(s_d3d.srv_heap);\n'
          '                D3D12_SHADER_RESOURCE_VIEW_DESC nv = {0};')

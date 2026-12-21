@@ -20,23 +20,23 @@ namespace
 constexpr uint64_t address_limit = UINT64_C(1) << 32;
 constexpr size_t page_size = 4096;
 constexpr size_t query_pages = 1024;
+constexpr size_t pass_block_pages = query_pages;
+constexpr size_t pass_block_bytes = pass_block_pages * page_size; /* 4 MiB */
+constexpr size_t pass_block_count = static_cast<size_t>(address_limit / pass_block_bytes);
 uint64_t page_writes[address_limit / page_size];
 uint64_t latest_write = 1;
 DWORD watched_page_size;
+uint32_t pass_block_epoch[pass_block_count];
+uint32_t current_pass_epoch = 0;
+unsigned pass_depth = 0;
 
-bool drain_write_watch(uint32_t ea, size_t bytes)
+bool drain_write_watch_range(uint64_t start_page_byte, uint64_t end_page_byte)
 {
-    if (watched_page_size != page_size || !bytes || bytes > address_limit - ea)
-        return false;
-
-    const uint64_t end = uint64_t(ea) + bytes;
-    const uint64_t page_mask = uint64_t(page_size) - 1;
-    const uint64_t page_end = (end + page_mask) & ~page_mask;
     static void *written[query_pages];
-    for (uint64_t page = ea & ~page_mask; page < page_end;)
+    for (uint64_t page = start_page_byte; page < end_page_byte;)
     {
         const size_t length = static_cast<size_t>(
-            std::min<uint64_t>(page_end - page, query_pages * page_size));
+            std::min<uint64_t>(end_page_byte - page, query_pages * page_size));
         ULONG_PTR count = query_pages;
         DWORD granularity = 0;
         // Read and reset atomically, with room for every page in this range.
@@ -65,6 +65,54 @@ bool drain_write_watch(uint32_t ea, size_t bytes)
     }
     return true;
 }
+
+bool drain_write_watch(uint32_t ea, size_t bytes)
+{
+    if (watched_page_size != page_size || !bytes || bytes > address_limit - ea)
+        return false;
+
+    const uint64_t end = uint64_t(ea) + bytes;
+    const uint64_t page_mask = uint64_t(page_size) - 1;
+    const uint64_t page_start = ea & ~page_mask;
+    const uint64_t page_end = (end + page_mask) & ~page_mask;
+
+    if (pass_depth > 0)
+    {
+        const size_t first_block = static_cast<size_t>(page_start / pass_block_bytes);
+        const size_t last_block = static_cast<size_t>((page_end - 1) / pass_block_bytes);
+        for (size_t b = first_block; b <= last_block; ++b)
+        {
+            if (pass_block_epoch[b] == current_pass_epoch)
+                continue;
+            const uint64_t b_start = uint64_t(b) * pass_block_bytes;
+            if (!drain_write_watch_range(b_start, b_start + pass_block_bytes))
+                return false;
+            pass_block_epoch[b] = current_pass_epoch;
+        }
+        return true;
+    }
+
+    return drain_write_watch_range(page_start, page_end);
+}
+}
+
+extern "C" void port_write_watch_begin_pass(void)
+{
+    if (pass_depth == 0)
+    {
+        if (++current_pass_epoch == 0)
+        {
+            std::memset(pass_block_epoch, 0, sizeof(pass_block_epoch));
+            current_pass_epoch = 1;
+        }
+    }
+    ++pass_depth;
+}
+
+extern "C" void port_write_watch_end_pass(void)
+{
+    if (pass_depth > 0)
+        --pass_depth;
 }
 
 // Unified 4 KiB page version for vertex/index caches sharing the same write-watch

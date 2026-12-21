@@ -365,8 +365,8 @@ static int port_rt_texture_view(D3D12DrawRecord* dr,unsigned unit)
  * Native render-target textures do not share that buffer decay rule. */
 static void port_rt_buffers_decay(void)
 {
-    const u64 required=port_parity_ticket[s_d3d.vp_parity&1]
-        ? port_parity_ticket[s_d3d.vp_parity&1]
+    const u64 required=port_parity_ticket[s_d3d.vp_parity&(PORT_VP_PARITIES-1)]
+        ? port_parity_ticket[s_d3d.vp_parity&(PORT_VP_PARITIES-1)]
         : s_d3d.fence_values[s_d3d.frame_index];
     if(s_d3d.off_rt_count && s_d3d.fence &&
        (FAILED(s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device)) ||

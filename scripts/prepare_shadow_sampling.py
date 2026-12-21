@@ -119,7 +119,8 @@ static void port_resolve_texture_unit(D3D12DrawRecord* dr,u32 _d,int _u)'''
                         srv_write_ex(wslot, s_d3d.vp_tex[ts].res, sf,
                                   rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf),
                                   _cube);'''
-    text = replace_once(text, old_sf, '''                        srv_write_ex(wslot, s_d3d.vp_tex[ts].res, sf,
+    text = replace_once(text, old_sf, '''                        srv_write_known(wslot, s_d3d.vp_tex[ts].res, s_d3d.vp_tex[ts].srv_uid,
+                                  s_d3d.vp_tex[ts].mip_levels, sf,
                                   rsx_remap_to_d3d(dr->tex[_u].ctrl1, port_rsx_tex_remap_base(_bf)),
                                   _cube);''')
     # Extend port_check_texture_units to verify zero-size/unsupported binds clear

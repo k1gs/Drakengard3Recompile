@@ -6,6 +6,7 @@ typedef struct {
     D3D12_RESOURCE_STATES state;
     int source;
     u64 batch;
+    u64 srv_uid;
 } PortFeedbackSurface;
 static PortFeedbackSurface* port_feedback_surfaces;
 static unsigned port_feedback_count,port_feedback_capacity;
@@ -30,8 +31,8 @@ static void port_feedback_begin_batch(void)
 {
     /* The caller has already waited for this parity's submission fence. A
      * timed-out wait must not allow reusing resources that commands reference. */
-    const u64 required=port_parity_ticket[s_d3d.vp_parity&1]
-        ? port_parity_ticket[s_d3d.vp_parity&1]
+    const u64 required=port_parity_ticket[s_d3d.vp_parity&(PORT_VP_PARITIES-1)]
+        ? port_parity_ticket[s_d3d.vp_parity&(PORT_VP_PARITIES-1)]
         : s_d3d.fence_values[s_d3d.frame_index];
     if(port_feedback_count && s_d3d.fence &&
        (FAILED(s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device)) ||
@@ -77,6 +78,7 @@ static ID3D12Resource* port_feedback_copy(int source)
             &IID_ID3D12Resource,(void**)&slot->resource);
         if(FAILED(hr)) {fprintf(stderr,"[feedback] resource creation failed %08lX\n",(unsigned long)hr);abort();}
         slot->state=D3D12_RESOURCE_STATE_COPY_DEST;
+        slot->srv_uid=port_next_srv_uid();
     }
     slot->batch=port_feedback_batch;
     D3D12_RESOURCE_STATES old=rt->st;
@@ -105,17 +107,24 @@ static int port_feedback_alias(int source,int color,const int mrt[3])
 }
 static void port_feedback_bind(const D3D12DrawRecord* dr,u32 draw,int color,const int mrt[3],u32 used)
 {
-    int copied[PORT_TEXTURE_UNITS];ID3D12Resource* snapshots[PORT_TEXTURE_UNITS];unsigned count=0;
+    int copied[PORT_TEXTURE_UNITS];ID3D12Resource* snapshots[PORT_TEXTURE_UNITS];u64 uids[PORT_TEXTURE_UNITS];unsigned count=0;
     for(unsigned u=0;u<PORT_TEXTURE_UNITS;u++) {
         int source=dr->tex_rt[u];
         if(!(used&(1u<<u)) || !port_feedback_alias(source,color,mrt)) continue;
         unsigned k=0;for(;k<count;k++) if(copied[k]==source) break;
-        if(k==count) {copied[count]=source;snapshots[count++]=port_feedback_copy(source);}
+        if(k==count) {
+            copied[count]=source;
+            snapshots[count]=port_feedback_copy(source);
+            u64 uid=0;
+            for(unsigned i=0;i<port_feedback_count;i++)
+                if(port_feedback_surfaces[i].resource==snapshots[count]) { uid=port_feedback_surfaces[i].srv_uid; break; }
+            uids[count++]=uid;
+        }
         /* Every draw has a separate descriptor window. The snapshot itself
          * can be reused in GPU order after its previous readers finish. */
-        srv_write(port_draw_srv_base()+draw*PORT_TEXTURE_UNITS+u,snapshots[k],
+        srv_write_known(port_draw_srv_base()+draw*PORT_TEXTURE_UNITS+u,snapshots[k],uids[k],1,
             (DXGI_FORMAT)s_d3d.off_rt[source].dxgi,
-            rsx_remap_to_d3d(dr->tex[u].ctrl1,dr->tex[u].fmt&0x9Fu));
+            rsx_remap_to_d3d(dr->tex[u].ctrl1,dr->tex[u].fmt&0x9Fu),0);
         if(getenv("PORT_RENDER_TRACE")) {
             static unsigned shown;if(shown++<32)
                 fprintf(stderr,"[feedback] draw=%u unit=%u source=%08X snapshot=%p\n",draw,u,s_d3d.off_rt[source].off,snapshots[k]);

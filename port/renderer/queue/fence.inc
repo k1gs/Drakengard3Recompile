@@ -8,7 +8,9 @@ static const char* const port_queue_cause_names[PORT_QUEUE_CAUSES] = {
 };
 #include "renderer/queue/timestamps.inc"
 #include "renderer/queue/async_labels.inc"
-static u64 port_parity_ticket[2];
+static u64 port_parity_ticket[PORT_VP_PARITIES];
+_Static_assert(SRV_HEAP_SIZE == DRAW_SRV_BASE + PORT_VP_PARITIES * MAX_DRAWS * PORT_TEXTURE_UNITS,
+               "SRV heap size must match PORT_VP_PARITIES");
 static int port_async_1d70_mode = -1;
 static int port_async_batch;
 static u32 port_async_label_ea;
@@ -32,7 +34,7 @@ static int port_async_1d70_enabled(void)
 
 static inline u32 port_draw_srv_base(void)
 {
-    return DRAW_SRV_BASE + (u32)(s_d3d.vp_parity & 1) * MAX_DRAWS * PORT_TEXTURE_UNITS;
+    return DRAW_SRV_BASE + (u32)(s_d3d.vp_parity & (PORT_VP_PARITIES - 1)) * MAX_DRAWS * PORT_TEXTURE_UNITS;
 }
 typedef enum {
     PORT_WAIT_SHARED_REUSE,
@@ -149,7 +151,7 @@ static void port_wait_for_tail(PortQueueWaitSite site)
 
 static void port_wait_parity(unsigned parity, PortQueueWaitSite site)
 {
-    const u64 ticket = port_parity_ticket[parity & 1];
+    const u64 ticket = port_parity_ticket[parity & (PORT_VP_PARITIES - 1)];
     if (!ticket) return;
     port_queue_check(port_wait_queue_ticket(ticket, site), "acquire upload parity");
 }
@@ -169,8 +171,8 @@ static void port_wait_for_zpass_readback(void)
 
 static void move_to_next_frame(int presented)
 {
-    const u32 submitted_parity = (u32)((s_d3d.vp_parity ^ 1) & 1);
-    const u32 next_parity = (u32)(s_d3d.vp_parity & 1);
+    const u32 submitted_parity = (u32)((s_d3d.vp_parity + PORT_VP_PARITIES - 1) & (PORT_VP_PARITIES - 1));
+    const u32 next_parity = (u32)(s_d3d.vp_parity & (PORT_VP_PARITIES - 1));
     const u64 ticket = port_queue_cover_tail();
     port_parity_ticket[submitted_parity] = ticket;
     port_stamp_retired_rts(ticket);

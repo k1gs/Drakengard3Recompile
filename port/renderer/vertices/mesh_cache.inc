@@ -264,7 +264,7 @@ static int port_mesh_cache_ensure_device(void)
 
 static int port_mesh_cache_ensure_staging(unsigned parity)
 {
-    parity &= 1u;
+    parity &= (PORT_VP_PARITIES - 1u);
     if (s_mesh_cache.staging[parity]) return 1;
     ID3D12Resource* buf = port_rt_buffer(PORT_MESH_STAGING_BYTES,
                                          D3D12_HEAP_TYPE_UPLOAD,
@@ -724,7 +724,7 @@ static PortMeshEntry* port_mesh_cache_build(const PortMeshKey* k, u64 hash,
     }
 
     /* Step D: reserve staging + DEFAULT slab space (rollback-safe on concurrent write). */
-    const unsigned parity = (unsigned)(s_d3d.vp_parity & 1);
+    const unsigned parity = (unsigned)(s_d3d.vp_parity & (PORT_VP_PARITIES - 1u));
     if (!port_mesh_cache_ensure_staging(parity)) return NULL;
     if (s_mesh_cache.copy_count >= PORT_MESH_MAX_COPIES) return NULL;
 
@@ -816,7 +816,7 @@ static PortMeshEntry* port_mesh_cache_build(const PortMeshKey* k, u64 hash,
 static void port_mesh_cache_flush_copies(ID3D12GraphicsCommandList* list)
 {
     if (!s_mesh_cache.copy_count) return;
-    const unsigned parity = (unsigned)(s_d3d.vp_parity & 1);
+    const unsigned parity = (unsigned)(s_d3d.vp_parity & (PORT_VP_PARITIES - 1u));
     ID3D12Resource* src = s_mesh_cache.staging[parity];
     if (!src) {
         s_mesh_cache.copy_count = 0;
@@ -885,7 +885,7 @@ static void port_mesh_cache_stamp_used(u64 ticket)
 
 static void port_mesh_cache_begin_parity(u32 parity)
 {
-    s_mesh_cache.staging_bump[parity & 1u] = 0;
+    s_mesh_cache.staging_bump[parity & (PORT_VP_PARITIES - 1u)] = 0;
 }
 
 static void port_mesh_cache_emit_stats(void)

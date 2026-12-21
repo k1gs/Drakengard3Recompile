@@ -11,6 +11,7 @@ def prepare(text):
     once('    u32 csum;           /* sparse checksum of the source bytes last uploaded */',
          '    u64 last_used;      /* host cache access order; never guest time */\n'
          '    u64 last_ticket;    /* last GPU fence ticket that referenced this slot */\n'
+         '    u64 srv_uid;        /* monotonic non-reused ID for SRV descriptor memoization */\n'
          '    size_t retained_bytes; /* source snapshot and both D3D12 allocations */\n'
          '    int hash_next;\n'
          '    u32 hash;\n'

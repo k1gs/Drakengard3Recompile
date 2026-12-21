@@ -18,7 +18,79 @@ def prepare(text):
     text = replace_once(
         text,
         '#define SRV_HEAP_SIZE (DRAW_SRV_BASE + MAX_DRAWS * PORT_TEXTURE_UNITS)',
-        '#define SRV_HEAP_SIZE (DRAW_SRV_BASE + 2 * MAX_DRAWS * PORT_TEXTURE_UNITS)',
+        '#define SRV_HEAP_SIZE (DRAW_SRV_BASE + 4 * MAX_DRAWS * PORT_TEXTURE_UNITS)',
+    )
+    text = replace_once(
+        text,
+        '    ID3D12CommandAllocator*    cmd_allocators[FRAME_COUNT];',
+        '    ID3D12CommandAllocator*    cmd_allocators[FRAME_COUNT];\n'
+        '    ID3D12CommandAllocator*    parity_allocators[4];',
+    )
+    text = replace_once(
+        text,
+        '    /* Create command allocators and command list */\n'
+        '    for (u32 i = 0; i < FRAME_COUNT; i++) {\n'
+        '        hr = s_d3d.device->lpVtbl->CreateCommandAllocator(\n'
+        '            s_d3d.device, D3D12_COMMAND_LIST_TYPE_DIRECT,\n'
+        '            &IID_ID3D12CommandAllocator, (void**)&s_d3d.cmd_allocators[i]);\n'
+        '        if (FAILED(hr)) return -1;\n'
+        '    }',
+        '    /* Create command allocators and command list */\n'
+        '    for (u32 i = 0; i < FRAME_COUNT; i++) {\n'
+        '        hr = s_d3d.device->lpVtbl->CreateCommandAllocator(\n'
+        '            s_d3d.device, D3D12_COMMAND_LIST_TYPE_DIRECT,\n'
+        '            &IID_ID3D12CommandAllocator, (void**)&s_d3d.cmd_allocators[i]);\n'
+        '        if (FAILED(hr)) return -1;\n'
+        '    }\n'
+        '    for (u32 i = 0; i < PORT_VP_PARITIES; i++) {\n'
+        '        if (i < FRAME_COUNT) {\n'
+        '            s_d3d.parity_allocators[i] = s_d3d.cmd_allocators[i];\n'
+        '        } else {\n'
+        '            hr = s_d3d.device->lpVtbl->CreateCommandAllocator(\n'
+        '                s_d3d.device, D3D12_COMMAND_LIST_TYPE_DIRECT,\n'
+        '                &IID_ID3D12CommandAllocator, (void**)&s_d3d.parity_allocators[i]);\n'
+        '            if (FAILED(hr)) return -1;\n'
+        '        }\n'
+        '    }',
+    )
+    text = replace_once(
+        text,
+        '    for (u32 i = 0; i < FRAME_COUNT; i++) {\n'
+        '        if (s_d3d.cmd_allocators[i]) s_d3d.cmd_allocators[i]->lpVtbl->Release(s_d3d.cmd_allocators[i]);\n'
+        '        if (s_d3d.render_targets[i]) s_d3d.render_targets[i]->lpVtbl->Release(s_d3d.render_targets[i]);\n'
+        '    }',
+        '    for (u32 i = FRAME_COUNT; i < PORT_VP_PARITIES; i++) {\n'
+        '        if (s_d3d.parity_allocators[i]) s_d3d.parity_allocators[i]->lpVtbl->Release(s_d3d.parity_allocators[i]);\n'
+        '    }\n'
+        '    for (u32 i = 0; i < FRAME_COUNT; i++) {\n'
+        '        if (s_d3d.cmd_allocators[i]) s_d3d.cmd_allocators[i]->lpVtbl->Release(s_d3d.cmd_allocators[i]);\n'
+        '        if (s_d3d.render_targets[i]) s_d3d.render_targets[i]->lpVtbl->Release(s_d3d.render_targets[i]);\n'
+        '    }',
+    )
+    text = replace_once(
+        text,
+        'bd.Width = (u64)VP_CB_STRIDE * MAX_DRAWS * 2;',
+        'bd.Width = (u64)VP_CB_STRIDE * MAX_DRAWS * PORT_VP_PARITIES;',
+    )
+    text = replace_once(
+        text,
+        'bd.Width = (u64)VP_FPCB_STRIDE * MAX_DRAWS * 2;',
+        'bd.Width = (u64)VP_FPCB_STRIDE * MAX_DRAWS * PORT_VP_PARITIES;',
+    )
+    text = replace_once(
+        text,
+        '    s_d3d.vp_parity ^= 1;  /* next frame\'s records go to the other half */',
+        '    s_d3d.vp_parity = (s_d3d.vp_parity + 1) & (PORT_VP_PARITIES - 1);  /* advance parity ring */',
+    )
+    text = replace_once(
+        text,
+        'u32 par=(u32)(s_d3d.vp_parity^1);unsigned shown=0;',
+        'u32 par=(u32)((s_d3d.vp_parity+PORT_VP_PARITIES-1)&(PORT_VP_PARITIES-1));unsigned shown=0;',
+    )
+    text = replace_once(
+        text,
+        'u32 par = (u32)(s_d3d.vp_parity ^ 1);',
+        'u32 par = (u32)((s_d3d.vp_parity + PORT_VP_PARITIES - 1) & (PORT_VP_PARITIES - 1));',
     )
     text = replace_once(
         text,
@@ -75,7 +147,7 @@ static void render_frame(void)
         text,
         '     * costs little. */\n    wait_for_gpu();',
         '''     * costs little. */
-    const u32 alloc_idx = (u32)(s_d3d.vp_parity & 1);
+    const u32 alloc_idx = (u32)(s_d3d.vp_parity & (PORT_VP_PARITIES - 1));
     if (port_allow_parity_overlap()) {
         port_wait_parity(alloc_idx, PORT_WAIT_SHARED_REUSE);
     } else {
@@ -97,8 +169,26 @@ static void render_frame(void)
     s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi]);
     s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL);''',
         '''    /* Reset command allocator and list */
-    s_d3d.cmd_allocators[alloc_idx]->lpVtbl->Reset(s_d3d.cmd_allocators[alloc_idx]);
-    s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[alloc_idx], NULL);''',
+    ID3D12CommandAllocator* active_alloc = s_d3d.parity_allocators[alloc_idx]
+        ? s_d3d.parity_allocators[alloc_idx] : s_d3d.cmd_allocators[fi];
+    active_alloc->lpVtbl->Reset(active_alloc);
+    s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, active_alloc, NULL);''',
+    )
+    text = replace_once(
+        text,
+        '            int seen_small_vp = 0, captured = 0;\n'
+        '            for (u32 d = 0; d < s_d3d.draw_count && d < MAX_DRAWS; d++) {',
+        '            int seen_small_vp = 0, captured = 0;\n'
+        '            port_tex_prepass_begin();\n'
+        '            for (u32 d = 0; d < s_d3d.draw_count && d < MAX_DRAWS; d++) {',
+    )
+    text = replace_once(
+        text,
+        '            if (cur_rt >= 0) {\n'
+        '                s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_handle, FALSE, dsv_handle.ptr ? &dsv_handle : NULL);',
+        '            port_tex_prepass_end();\n'
+        '            if (cur_rt >= 0) {\n'
+        '                s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_handle, FALSE, dsv_handle.ptr ? &dsv_handle : NULL);',
     )
     text = replace_once(
         text,
