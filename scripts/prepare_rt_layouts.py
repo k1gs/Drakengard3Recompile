@@ -13,6 +13,7 @@ def prepare(text):
     once('    OffRT                 off_rt[MAX_OFF_RTS];',
          '    OffRT*                off_rt;\n    unsigned              off_rt_count,off_rt_capacity;')
     once('    u32                   address, source_pitch;', '''    u32                   address, source_pitch, layout_format, mips;
+    u32                   phys_w, phys_h;
     ID3D12Resource*        backing;
     ID3D12Resource*        transfer;
     u64                   backing_size, transfer_size;
@@ -131,4 +132,6 @@ def prepare(text):
     once('    /* Release D3D12 resources */',
          '    port_rt_storage_release();\n    /* Release D3D12 resources */')
     text+='\n'+(root/'port/checks/rt_layouts_gpu.inc').read_text(encoding='utf-8')
+    from prepare_render_scale import prepare as prepare_render_scale
+    text=prepare_render_scale(text)
     return text

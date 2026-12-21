@@ -31,6 +31,19 @@ static D3D12_RECT port_draw_scissor(const D3D12DrawRecord* dr,u32 width,u32 heig
     return r;
 }
 
+static D3D12_RECT port_draw_scissor_scaled(const D3D12DrawRecord* dr,
+                                           u32 guest_w,u32 guest_h,
+                                           u32 phys_w,u32 phys_h)
+{
+    D3D12_RECT g=port_draw_scissor(dr,guest_w,guest_h);
+    if(guest_w==phys_w && guest_h==phys_h) return g;
+    D3D12_RECT r={(LONG)port_scale_coord((u32)g.left,guest_w,phys_w),
+                  (LONG)port_scale_coord((u32)g.top,guest_h,phys_h),
+                  (LONG)port_scale_coord((u32)g.right,guest_w,phys_w),
+                  (LONG)port_scale_coord((u32)g.bottom,guest_h,phys_h)};
+    return r;
+}
+
 '''
     check = (Path(__file__).resolve().parent.parent /
              'port/checks/scissor_gpu.inc').read_text(encoding='utf-8')

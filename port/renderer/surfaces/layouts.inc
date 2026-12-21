@@ -82,7 +82,7 @@ static void port_rt_copy_pipeline(void)
     if(port_rt_copy_pso)return;
     D3D12_ROOT_PARAMETER p[3]={0};p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
     p[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;
-    p[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;p[2].Constants.Num32BitValues=11;
+    p[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;p[2].Constants.Num32BitValues=15;
     D3D12_ROOT_SIGNATURE_DESC rd={0};rd.NumParameters=3;rd.pParameters=p;
     ID3DBlob* root=NULL;ID3DBlob* shader=NULL;ID3DBlob* error=NULL;
     HRESULT hr=D3D12SerializeRootSignature(&rd,D3D_ROOT_SIGNATURE_VERSION_1,&root,&error);
@@ -90,7 +90,7 @@ static void port_rt_copy_pipeline(void)
     hr=s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device,0,root->lpVtbl->GetBufferPointer(root),root->lpVtbl->GetBufferSize(root),&IID_ID3D12RootSignature,(void**)&port_rt_copy_root);
     root->lpVtbl->Release(root);port_rt_require(hr);
     const char* code="ByteAddressBuffer src:register(t0);RWByteAddressBuffer dst:register(u0);"
-        "cbuffer P:register(b0){uint words,height,guestPitch,nativePitch,encoding,toGuest,wordsPerPixel,swizzled,logW,logH,guestBase;}"
+        "cbuffer P:register(b0){uint words,height,guestPitch,nativePitch,encoding,toGuest,wordsPerPixel,swizzled,logW,logH,guestBase,guestW,guestH,nativeW,nativeH;}"
         "uint morton(uint x,uint y){uint r=0,b=0;for(uint i=0;i<max(logW,logH);i++){"
         "if(i<logW){r|=((x>>i)&1)<<b;b++;}if(i<logH){r|=((y>>i)&1)<<b;b++;}}return r;}"
         "[numthreads(64,1,1)] void main(uint3 id:SV_DispatchThreadID){if(id.x>=words||id.y>=height)return;"
@@ -105,8 +105,13 @@ static void port_rt_copy_pipeline(void)
         "if(encoding==5){uint at=toGuest+id.y*nativePitch+id.x*2;"
         "uint z=(src.Load(at&~3u)>>((at&2u)*8))&0xffff;"
         "dst.Store(id.y*wordsPerPixel+id.x*4,asuint((float)z/65535.0));return;}"
-        "uint g=guestBase+(swizzled?(morton(id.x/wordsPerPixel,id.y)*wordsPerPixel+id.x%wordsPerPixel)*4:id.y*guestPitch+id.x*4);"
-        "uint n=id.y*nativePitch+id.x*4;uint v=src.Load(toGuest?n:g);"
+        "uint px=id.x/wordsPerPixel;uint comp=id.x%wordsPerPixel;"
+        "uint gx=toGuest?px:(px*guestW)/nativeW;"
+        "uint gy=toGuest?id.y:(id.y*guestH)/nativeH;"
+        "uint nx=toGuest?((px*nativeW+guestW-1u)/guestW):px;"
+        "uint ny=toGuest?((id.y*nativeH+guestH-1u)/guestH):id.y;"
+        "uint g=guestBase+(swizzled?(morton(gx,gy)*wordsPerPixel+comp)*4:gy*guestPitch+(gx*wordsPerPixel+comp)*4);"
+        "uint n=ny*nativePitch+(nx*wordsPerPixel+comp)*4;uint v=src.Load(toGuest?n:g);"
         "if(encoding==0)v=toGuest?((v<<8)|(v>>24)):((v>>8)|(v<<24));"
         "else if(encoding==1)v=((v&0x00ff00ff)<<8)|((v>>8)&0x00ff00ff);"
         "else v=(v>>24)|((v>>8)&0x0000ff00)|((v<<8)&0x00ff0000)|(v<<24);dst.Store(toGuest?g:n,v);}";
@@ -117,7 +122,7 @@ static void port_rt_copy_pipeline(void)
     hr=s_d3d.device->lpVtbl->CreateComputePipelineState(s_d3d.device,&pd,&IID_ID3D12PipelineState,(void**)&port_rt_copy_pso);
     shader->lpVtbl->Release(shader);port_rt_require(hr);
 }
-static void port_rt_dispatch_raw_copy(ID3D12Resource* source,ID3D12Resource* dest,const u32 c[11])
+static void port_rt_dispatch_raw_copy(ID3D12Resource* source,ID3D12Resource* dest,const u32 c[15])
 {
     port_rt_copy_pipeline();
     ID3D12GraphicsCommandList* list=s_d3d.cmd_list;
@@ -125,7 +130,7 @@ static void port_rt_dispatch_raw_copy(ID3D12Resource* source,ID3D12Resource* des
     list->lpVtbl->SetPipelineState(list,port_rt_copy_pso);
     list->lpVtbl->SetComputeRootShaderResourceView(list,0,source->lpVtbl->GetGPUVirtualAddress(source));
     list->lpVtbl->SetComputeRootUnorderedAccessView(list,1,dest->lpVtbl->GetGPUVirtualAddress(dest));
-    list->lpVtbl->SetComputeRoot32BitConstants(list,2,11,c,0);
+    list->lpVtbl->SetComputeRoot32BitConstants(list,2,15,c,0);
     list->lpVtbl->Dispatch(list,(c[0]+63)/64,c[1],1);
 }
 static void port_rt_stage(OffRT* r,u64 bytes)
@@ -143,9 +148,13 @@ static unsigned port_rt_log2(u32 value)
 static void port_rt_transform(OffRT* r,const rsx_tex_level* level,const D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp,int to_guest)
 {
     unsigned bpp=port_rt_bpp((DXGI_FORMAT)r->dxgi);int swizzled=(r->layout_format&0x20u)==0;
-    u32 c[11]={level->w*bpp/4,level->h,level->tl.row_bytes,fp->Footprint.RowPitch,
+    u32 native_w=fp->Footprint.Width,native_h=fp->Footprint.Height;
+    u32 dispatch_w=(to_guest?level->w:native_w)*(bpp/4);
+    u32 dispatch_h=to_guest?level->h:native_h;
+    u32 c[15]={dispatch_w,dispatch_h,level->tl.row_bytes,fp->Footprint.RowPitch,
         r->dxgi==DXGI_FORMAT_R8G8B8A8_UNORM?0:r->dxgi==DXGI_FORMAT_R16G16B16A16_FLOAT?1:2,
-        (u32)to_guest,bpp/4,(u32)swizzled,port_rt_log2(level->w),port_rt_log2(level->h),level->offset};
+        (u32)to_guest,bpp/4,(u32)swizzled,port_rt_log2(level->w),port_rt_log2(level->h),level->offset,
+        level->w,level->h,native_w,native_h};
     ID3D12Resource* source=to_guest?r->transfer:r->backing;ID3D12Resource* dest=to_guest?r->backing:r->transfer;
     D3D12_RESOURCE_STATES* source_state=to_guest?&r->transfer_state:&r->backing_state;
     D3D12_RESOURCE_STATES* dest_state=to_guest?&r->backing_state:&r->transfer_state;
@@ -275,12 +284,13 @@ static void port_rt_import(OffRT* r,const rsx_tex_level* levels,unsigned count)
 static int port_rt_get_view(u32 off,u32 address,u32 pitch,u32 w,u32 h,DXGI_FORMAT format,u32 layout,u32 requested)
 {
     if(!s_d3d.device || !s_d3d.cmd_list)return -1;
-    if(!w)w=s_d3d.width;if(!h)h=s_d3d.height;
+    if(!w)w=port_guest_display_w();if(!h)h=port_guest_display_h();
     unsigned bpp=port_rt_bpp(format);int linear=(layout&0x20u)!=0;
     if(!w || !h || w>D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || h>D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
        (linear && pitch && (pitch<w*bpp || (pitch&3))) || (!linear && ((w&(w-1)) || (h&(h-1))))) {
         fprintf(stderr,"[rt-layout] unsupported layout ea=%08X %ux%u pitch=%u fmt=%u layout=%02X\n",address,w,h,pitch,(unsigned)format,layout);abort();
     }
+    const u32 phys_w=port_scale_dim(w),phys_h=port_scale_dim(h);
     u32 effective_pitch=linear?(pitch?pitch:w*bpp):0;
     rsx_tex_level levels[RSX_MAX_TEXTURE_LEVELS];u32 span=0;
     u32 count=port_mip_chain(layout,w,h,requested,effective_pitch,levels,&span,0);if(!count)abort();
@@ -293,15 +303,15 @@ static int port_rt_get_view(u32 off,u32 address,u32 pitch,u32 w,u32 h,DXGI_FORMA
         port_rt_overlap(address,sync_span,s_d3d.off_rt[i].address,s_d3d.off_rt[i].backing_size))port_rt_publish(&s_d3d.off_rt[i]);
     if(slot<0){port_rt_reserve(s_d3d.off_rt_count+1);slot=(int)s_d3d.off_rt_count++;s_d3d.off_rt[slot].address=address;}
     OffRT* r=&s_d3d.off_rt[slot];r->used=1;
-    if(r->res && r->w==w && r->h==h && r->dxgi==(u32)format && r->source_pitch==effective_pitch && r->layout_format==layout && r->mips==count) {
+    if(r->res && r->w==w && r->h==h && r->phys_w==phys_w && r->phys_h==phys_h && r->dxgi==(u32)format && r->source_pitch==effective_pitch && r->layout_format==layout && r->mips==count) {
         if(r->stale){port_rt_native_state(r,D3D12_RESOURCE_STATE_COPY_DEST);port_rt_import(r,levels,count);r->stale=0;}
         return slot;
     }
     port_rt_publish(r);
     port_retire_resources(r->res,r->up);r->res=NULL;r->up=NULL;
     port_rt_grow_backing(r,span);
-    r->off=off;r->w=w;r->h=h;r->dxgi=(u32)format;r->source_pitch=effective_pitch;r->layout_format=layout;r->mips=count;r->dirty=0;r->stale=0;
-    D3D12_RESOURCE_DESC d={0};d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=w;d.Height=h;
+    r->off=off;r->w=w;r->h=h;r->phys_w=phys_w;r->phys_h=phys_h;r->dxgi=(u32)format;r->source_pitch=effective_pitch;r->layout_format=layout;r->mips=count;r->dirty=0;r->stale=0;
+    D3D12_RESOURCE_DESC d={0};d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=phys_w;d.Height=phys_h;
     d.DepthOrArraySize=1;d.MipLevels=(UINT16)count;d.SampleDesc.Count=1;d.Format=format;d.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     D3D12_HEAP_PROPERTIES hp={0};hp.Type=D3D12_HEAP_TYPE_DEFAULT;
     /* A fast-clear hint only; initialization still comes from GPU bytes. */

@@ -40,5 +40,20 @@ static int port_decompile_guest_fp(const u8* ucode,u32 bytes,int exp32,u32 cube_
     size_t tail=strlen(end)+1;
     if((size_t)(begin-out)+sizeof(layout)-1+tail>size) return -1;
     memmove(begin+sizeof(layout)-1,end,tail);memcpy(begin,layout,sizeof(layout)-1);
-    return n;
+    /* Map D3D12 SV_Position.xy (scaled physical pixels) back to guest RSX WPOS
+     * pixels using rsx_alphatest.w = 1 / render_scale (default 1.0 when unset). */
+    {
+        const char wpos_from[]="input.position";
+        const char wpos_to[]="(float4(input.position.xy*(rsx_alphatest.w>0.0?rsx_alphatest.w:1.0),input.position.zw))";
+        const size_t from_len=sizeof(wpos_from)-1, to_len=sizeof(wpos_to)-1;
+        char* cur=out;
+        while((cur=strstr(cur,wpos_from))!=NULL) {
+            size_t len=strlen(out);
+            if(len-from_len+to_len+1>size) return -1;
+            memmove(cur+to_len,cur+from_len,strlen(cur+from_len)+1);
+            memcpy(cur,wpos_to,to_len);
+            cur+=to_len;
+        }
+    }
+    return (int)strlen(out);
 }

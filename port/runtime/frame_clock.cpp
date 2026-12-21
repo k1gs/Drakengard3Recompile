@@ -61,8 +61,8 @@ static DWORD WINAPI frame_clock(LPVOID)
     if (!title || !*title)
         title = "ps3recomp";
 
-    const PortVideoMode mode = port_video_mode();
-    int rsx_ok = (rsx_d3d12_backend_init(mode.width, mode.height, title) == 0);
+    const PortRenderScale scale = port_render_scale();
+    int rsx_ok = (rsx_d3d12_backend_init(scale.output_width, scale.output_height, title) == 0);
     const bool capture_requested = port_overlay_capture_enabled() != 0;
     if (rsx_ok && (IsWindowVisible(port_rsx_window()) || capture_requested))
         overlay_active = port_overlay_start(port_rsx_window()) != 0;

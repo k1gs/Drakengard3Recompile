@@ -97,24 +97,34 @@ static ID3D12Resource* port_sample_depth_view(PortDepthSurface* surface, unsigne
 {
     // Two units in one draw can read different rectangles of the same producer.
     PortDepthSnapshot* view = &surface->views[unit][packed];
+    const u32 surf_pw = surface->phys_width ? surface->phys_width : surface->key.width;
+    const u32 surf_ph = surface->phys_height ? surface->phys_height : surface->key.height;
+    const u32 px = port_scale_coord(x, surface->key.width, surf_pw);
+    const u32 py = port_scale_coord(y, surface->key.height, surf_ph);
+    u32 pw = port_scale_coord(x + width, surface->key.width, surf_pw) - px;
+    u32 ph = port_scale_coord(y + height, surface->key.height, surf_ph) - py;
+    if (!pw) pw = 1;
+    if (!ph) ph = 1;
+    if (px + pw > surf_pw) pw = surf_pw - px;
+    if (py + ph > surf_ph) ph = surf_ph - py;
     const u64 depth_generation = surface->depth_generation;
     const u64 stencil_generation = surface->stencil_generation;
-    const int resize = !view->texture || view->width != width || view->height != height;
+    const int resize = !view->texture || view->phys_width != pw || view->phys_height != ph;
     const int current = view->depth_generation == depth_generation &&
         (!packed || !needs_stencil || view->stencil_generation == stencil_generation);
-    if (!resize && current && view->x == x && view->y == y)
+    if (!resize && current && view->x == x && view->y == y && view->width == width && view->height == height)
         return view->texture;
 
     const DXGI_FORMAT format = packed ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R32_FLOAT;
-    const u32 pitch = (width * 4u + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) &
+    const u32 pitch = (pw * 4u + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) &
                       ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
     if (resize) {
         // Older command lists can still reference these resource objects and descriptors.
         port_retire_resources(view->texture, view->pixels);
         D3D12_RESOURCE_DESC desc = {0};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width = width;
-        desc.Height = height;
+        desc.Width = pw;
+        desc.Height = ph;
         desc.DepthOrArraySize = 1;
         desc.MipLevels = 1;
         desc.Format = format;
@@ -124,7 +134,7 @@ static ID3D12Resource* port_sample_depth_view(PortDepthSurface* surface, unsigne
         port_rt_require(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &heap,
             D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
             &IID_ID3D12Resource, (void**)&view->texture));
-        view->pixels = port_rt_buffer((u64)pitch * height, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, 1);
+        view->pixels = port_rt_buffer((u64)pitch * ph, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, 1);
     }
 
     port_copy_depth_planes(surface, packed);
@@ -132,10 +142,10 @@ static ID3D12Resource* port_sample_depth_view(PortDepthSurface* surface, unsigne
     const u32 depth_pitch = surface->planes[0].Footprint.RowPitch;
     const u32 stencil_pitch = surface->planes[1].Footprint.RowPitch;
     const u32 encoding = packed ? 3u : (bpp == 4 ? 4u : 5u);
-    const u32 depth_at = y * depth_pitch + x * bpp;
-    const u32 stencil_at = (u32)surface->planes[1].Offset + y * stencil_pitch + x;
-    const u32 constants[11] = {width, height, stencil_pitch, depth_pitch, encoding, depth_at,
-                               pitch, 0, 0, 0, stencil_at};
+    const u32 depth_at = py * depth_pitch + px * bpp;
+    const u32 stencil_at = (u32)surface->planes[1].Offset + py * stencil_pitch + px;
+    const u32 constants[15] = {pw, ph, stencil_pitch, depth_pitch, encoding, depth_at,
+                               pitch, 0, 0, 0, stencil_at, 0, 0, 0, 0};
     D3D12_RESOURCE_STATES planes = D3D12_RESOURCE_STATE_COMMON, pixels = D3D12_RESOURCE_STATE_COMMON;
     D3D12_RESOURCE_STATES sampled = resize ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     port_rt_buffer_state(surface->plane_buffer, &planes, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -147,7 +157,7 @@ static ID3D12Resource* port_sample_depth_view(PortDepthSurface* surface, unsigne
     D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
     src.pResource = view->pixels;
     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    src.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){format, width, height, 1, pitch};
+    src.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){format, pw, ph, 1, pitch};
     dst.pResource = view->texture;
     dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
@@ -155,6 +165,8 @@ static ID3D12Resource* port_sample_depth_view(PortDepthSurface* surface, unsigne
     port_rt_buffer_state(view->texture, &sampled, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     view->width = width;
     view->height = height;
+    view->phys_width = pw;
+    view->phys_height = ph;
     view->x = x;
     view->y = y;
     view->depth_generation = depth_generation;

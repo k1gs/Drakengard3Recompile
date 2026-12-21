@@ -21,11 +21,36 @@ int port_check_video_mode(void)
     for (unsigned i = 0; i < 3; ++i) vm_write32(table + 120 + i * 4, UINT32_MAX);
     port_prepare_video_mode();
     const PortVideoMode mode = port_video_mode();
-    const char* requested = getenv("PORT_VIDEO_MODE");
-    const int wants_hd = requested && strcmp(requested, "720p") == 0;
-    const int chosen = mode.resolution_id == (wants_hd ? 2 : 1) &&
-                       vm_read32(entry + 4) == (wants_hd ? 4u : 1u) &&
-                       vm_read32(entry) == 1 && vm_read32(entry + 8) == 2;
+    const PortRenderScale scale = port_render_scale();
+    const char* requested_scale = getenv("PORT_RENDER_SCALE");
+    const char* requested_mode = getenv("PORT_VIDEO_MODE");
+    uint32_t expected_num = 3, expected_den = 2;
+    if (requested_scale && *requested_scale) {
+        if (strcmp(requested_scale, "1") == 0 || strcmp(requested_scale, "1.0") == 0 ||
+            strcmp(requested_scale, "1x") == 0 || strcmp(requested_scale, "1.0x") == 0) {
+            expected_num = 1; expected_den = 1;
+        } else if (strcmp(requested_scale, "1.5") == 0 || strcmp(requested_scale, "1.5x") == 0) {
+            expected_num = 3; expected_den = 2;
+        } else if (strcmp(requested_scale, "2") == 0 || strcmp(requested_scale, "2.0") == 0 ||
+                   strcmp(requested_scale, "2x") == 0 || strcmp(requested_scale, "2.0x") == 0) {
+            expected_num = 2; expected_den = 1;
+        } else if (strcmp(requested_scale, "3") == 0 || strcmp(requested_scale, "3.0") == 0 ||
+                   strcmp(requested_scale, "3x") == 0 || strcmp(requested_scale, "3.0x") == 0) {
+            expected_num = 3; expected_den = 1;
+        }
+    } else if (requested_mode && *requested_mode) {
+        if (strcmp(requested_mode, "720p") == 0) { expected_num = 1; expected_den = 1; }
+        else if (strcmp(requested_mode, "1440p") == 0) { expected_num = 2; expected_den = 1; }
+        else if (strcmp(requested_mode, "2160p") == 0 || strcmp(requested_mode, "4k") == 0 ||
+                 strcmp(requested_mode, "4K") == 0) { expected_num = 3; expected_den = 1; }
+    }
+    const int chosen = mode.resolution_id == CELL_VIDEO_OUT_RESOLUTION_720 &&
+                       mode.width == 1280 && mode.height == 720 &&
+                       vm_read32(entry + 4) == 4u &&
+                       vm_read32(entry) == 1 && vm_read32(entry + 8) == 2 &&
+                       scale.num == expected_num && scale.den == expected_den &&
+                       scale.output_width == (uint16_t)(1280u * expected_num / expected_den) &&
+                       scale.output_height == (uint16_t)(720u * expected_num / expected_den);
     const uintptr_t ea = 0x12000;
     uint8_t* info = vm_base + ea;
     memset(info - 1, 0xbe, 458);
@@ -46,7 +71,14 @@ int port_check_video_mode(void)
     vm_write32(table, 0xff);
     port_prepare_video_mode();
     ok &= port_video_mode().resolution_id == 2 && vm_read32(entry + 4) == 4;
-    fprintf(stderr, "[compat-check] video mode id=%u %ux%u guest mode offset=32 size=456 %s\n",
-            mode.resolution_id, mode.width, mode.height, ok ? "PASS" : "FAIL");
+    port_set_render_scale_for_test(2, 1);
+    ok &= port_render_scale().output_width == 2560 && port_render_scale().output_height == 1440;
+    port_set_render_scale_for_test(3, 1);
+    ok &= port_render_scale().output_width == 3840 && port_render_scale().output_height == 2160;
+    port_set_render_scale_for_test(1, 1);
+    ok &= port_render_scale().output_width == 1280 && port_render_scale().output_height == 720;
+    fprintf(stderr, "[compat-check] video mode guest=%ux%u id=%u scale=%u/%u out=%ux%u offset=32 size=456 %s\n",
+            mode.width, mode.height, mode.resolution_id,
+            scale.num, scale.den, scale.output_width, scale.output_height, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

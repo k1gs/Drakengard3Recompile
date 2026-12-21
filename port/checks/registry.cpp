@@ -39,6 +39,7 @@ extern "C"
     int port_check_clear_gpu();
     int port_check_color_surfaces_gpu();
     int port_check_rt_layouts_gpu();
+    int port_check_render_scale_gpu();
     int port_check_nv0039();
     int port_check_gcm_address_space();
     int port_check_vblank_counter();
@@ -88,6 +89,7 @@ const Check checks[] = {
     {"--check-nv0039", port_check_nv0039},
     {"--check-gcm-address-space", port_check_gcm_address_space},
     {"--check-rt-layouts-gpu", port_check_rt_layouts_gpu},
+    {"--check-render-scale-gpu", port_check_render_scale_gpu},
     {"--check-color-surfaces-gpu", port_check_color_surfaces_gpu},
     {"--check-rt-lifetime-gpu", port_check_rt_lifetime_gpu},
     {"--check-clear-gpu", port_check_clear_gpu},

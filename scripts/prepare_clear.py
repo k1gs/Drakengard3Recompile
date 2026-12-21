@@ -36,8 +36,8 @@ def prepare(text):
                     if(dsv_handle.ptr) port_clear_depth_view(dr,dsv_handle);
                     D3D12_CPU_DESCRIPTOR_HANDLE targets[4];UINT count=1;
                     targets[0]=cur_rt>=0 ? off_rt_rtv(cur_rt) : rtv_handle;
-                    u32 width=cur_rt>=0 ? s_d3d.off_rt[cur_rt].w : s_d3d.width;
-                    u32 height=cur_rt>=0 ? s_d3d.off_rt[cur_rt].h : s_d3d.height;
+                    u32 width=cur_rt>=0 ? s_d3d.off_rt[cur_rt].w : port_guest_display_w();
+                    u32 height=cur_rt>=0 ? s_d3d.off_rt[cur_rt].h : port_guest_display_h();
                     DXGI_FORMAT format=cur_rt>=0 ? (DXGI_FORMAT)s_d3d.off_rt[cur_rt].dxgi : DXGI_FORMAT_R8G8B8A8_UNORM;
                     port_clear_color_view(dr,targets[0],width,height,format);
                     for(int m=0;m<3;m++) if(cur_m[m]>=0) {

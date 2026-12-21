@@ -4,44 +4,97 @@
 #include <cstdlib>
 #include <cstring>
 
-extern "C" uint32_t vm_read32(uint64_t);
-extern "C" void vm_write32(uint64_t, uint32_t);
-
 namespace
 {
 constexpr PortVideoMode hd{1280, 720, CELL_VIDEO_OUT_RESOLUTION_720};
-constexpr PortVideoMode full_hd{1920, 1080, CELL_VIDEO_OUT_RESOLUTION_1080};
-PortVideoMode active = hd;
+constexpr PortRenderScale scale_1x{1, 1, 1280, 720};
+constexpr PortRenderScale scale_1_5x{3, 2, 1920, 1080};
+constexpr PortRenderScale scale_2x{2, 1, 2560, 1440};
+constexpr PortRenderScale scale_3x{3, 1, 3840, 2160};
 
-// The title copies its (display mode, render mode, aspect) table to the stack
-// at 0x008c5044. Its 1080p display entry selects the console's 480p fallback.
-// Only the render preference changes. The title still negotiates the mode,
-// computes its own pitches and allocates its own color and depth surfaces.
-constexpr uint32_t table = 0x0199ec10;
-constexpr uint32_t full_hd_entry = table + 3 * 12;
-bool matches_preference(uint32_t row, uint32_t display, uint32_t render, uint32_t aspect)
+PortVideoMode active = hd;
+PortRenderScale active_scale = scale_1x;
+
+bool parse_render_scale(const char* value, PortRenderScale& out)
 {
-    return vm_read32(row) == display && vm_read32(row + 4) == render && vm_read32(row + 8) == aspect;
+    if (!value || !*value) return false;
+    if (std::strcmp(value, "1") == 0 || std::strcmp(value, "1.0") == 0 ||
+        std::strcmp(value, "1x") == 0 || std::strcmp(value, "1.0x") == 0) {
+        out = scale_1x;
+        return true;
+    }
+    if (std::strcmp(value, "1.5") == 0 || std::strcmp(value, "1.5x") == 0) {
+        out = scale_1_5x;
+        return true;
+    }
+    if (std::strcmp(value, "2") == 0 || std::strcmp(value, "2.0") == 0 ||
+        std::strcmp(value, "2x") == 0 || std::strcmp(value, "2.0x") == 0) {
+        out = scale_2x;
+        return true;
+    }
+    if (std::strcmp(value, "3") == 0 || std::strcmp(value, "3.0") == 0 ||
+        std::strcmp(value, "3x") == 0 || std::strcmp(value, "3.0x") == 0) {
+        out = scale_3x;
+        return true;
+    }
+    return false;
 }
 }
 
 extern "C" PortVideoMode port_video_mode() { return active; }
 
+extern "C" PortRenderScale port_render_scale() { return active_scale; }
+
+extern "C" void port_set_render_scale_for_test(uint32_t num, uint32_t den)
+{
+    if (!num || !den) {
+        active_scale = scale_1x;
+        return;
+    }
+    const uint32_t ow = (uint32_t)(((uint64_t)hd.width * num + (den / 2u)) / den);
+    const uint32_t oh = (uint32_t)(((uint64_t)hd.height * num + (den / 2u)) / den);
+    active_scale = PortRenderScale{num, den, (uint16_t)ow, (uint16_t)oh};
+}
+
 extern "C" void port_prepare_video_mode()
 {
-    const char* value = std::getenv("PORT_VIDEO_MODE");
+    // Keep the guest on its native PS3 1280x720 mode so Scaleform UI, menus,
+    // loading fades, and clipping stay 100% native, while scaling internal
+    // D3D12 render targets, depth buffers, viewports, and scanout cleanly.
     active = hd;
-    if (!value || std::strcmp(value, "720p") != 0) {
-        if (value && *value && std::strcmp(value, "1080p") != 0)
-            std::fprintf(stderr, "[video] Unknown PORT_VIDEO_MODE '%s', using the default\n", value);
-        if (matches_preference(table, 2, 2, 2) && matches_preference(full_hd_entry, 1, 4, 2) &&
-            matches_preference(table + 10 * 12, UINT32_MAX, UINT32_MAX, UINT32_MAX)) {
-            vm_write32(full_hd_entry + 4, CELL_VIDEO_OUT_RESOLUTION_1080);
-            active = full_hd;
+    active_scale = scale_1_5x;
+
+    const char* scale_env = std::getenv("PORT_RENDER_SCALE");
+    PortRenderScale parsed = scale_1_5x;
+    if (scale_env && *scale_env) {
+        if (parse_render_scale(scale_env, parsed)) {
+            active_scale = parsed;
         } else {
-            std::fprintf(stderr, "[video] Unrecognized display preferences, using 720p\n");
+            std::fprintf(stderr, "[video] Unknown PORT_RENDER_SCALE '%s', using auto selection\n", scale_env);
+            scale_env = nullptr;
         }
     }
+    if (!scale_env || !*scale_env) {
+        const char* mode_env = std::getenv("PORT_VIDEO_MODE");
+        if (mode_env && *mode_env) {
+            if (std::strcmp(mode_env, "720p") == 0) {
+                active_scale = scale_1x;
+            } else if (std::strcmp(mode_env, "1080p") == 0) {
+                active_scale = scale_1_5x;
+            } else if (std::strcmp(mode_env, "1440p") == 0) {
+                active_scale = scale_2x;
+            } else if (std::strcmp(mode_env, "2160p") == 0 || std::strcmp(mode_env, "4k") == 0 ||
+                       std::strcmp(mode_env, "4K") == 0) {
+                active_scale = scale_3x;
+            } else {
+                std::fprintf(stderr, "[video] Unknown PORT_VIDEO_MODE '%s', using default 1080p (1.5x)\n", mode_env);
+            }
+        }
+    }
+
     cellVideoOut_set_resolution(active.resolution_id);
-    std::fprintf(stderr, "[video] Selected display and render preference %ux%u\n", active.width, active.height);
+    std::fprintf(stderr, "[video] Guest %ux%u (id=%u), internal render scale %.2fx -> output %ux%u\n",
+                 active.width, active.height, active.resolution_id,
+                 (double)active_scale.num / (double)active_scale.den,
+                 active_scale.output_width, active_scale.output_height);
 }

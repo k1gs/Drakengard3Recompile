@@ -79,12 +79,13 @@ static void port_snapshot_depth(D3D12DrawRecord* dr,const rsx_state* st)
 typedef struct {
     ID3D12Resource* texture;
     ID3D12Resource* pixels;
-    u32 x, y, width, height;
+    u32 x, y, width, height, phys_width, phys_height;
     u64 depth_generation, stencil_generation;
 } PortDepthSnapshot;
 
 typedef struct {
     PortDepthKey key;
+    u32 phys_width, phys_height;
     ID3D12Resource* resource;
     ID3D12Resource* plane_buffer;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT planes[2];
@@ -110,8 +111,13 @@ static D3D12_CPU_DESCRIPTOR_HANDLE port_depth_view(const D3D12DrawRecord* dr)
 {
     D3D12_CPU_DESCRIPTOR_HANDLE none={0};
     if(!dr->depth_required) return none;
-    int found=port_find_depth(port_depth_surfaces,port_depth_count,&dr->depth_surface);
-    if(found>=0) return port_depth_surfaces[found].view;
+    const u32 want_pw=port_scale_dim(dr->depth_surface.width);
+    const u32 want_ph=port_scale_dim(dr->depth_surface.height);
+    for(unsigned i=0;i<port_depth_count;i++)
+        if(port_depth_equal(&port_depth_surfaces[i].key,&dr->depth_surface) &&
+           port_depth_surfaces[i].phys_width==want_pw &&
+           port_depth_surfaces[i].phys_height==want_ph)
+            return port_depth_surfaces[i].view;
     if(port_depth_count==port_depth_capacity) {
         unsigned count=port_depth_capacity ? port_depth_capacity*2 : 8;
         if(count<=port_depth_capacity || (size_t)count>SIZE_MAX/sizeof(*port_depth_surfaces)) abort();
@@ -121,12 +127,14 @@ static D3D12_CPU_DESCRIPTOR_HANDLE port_depth_view(const D3D12DrawRecord* dr)
     }
     PortDepthSurface* s=&port_depth_surfaces[port_depth_count];memset(s,0,sizeof(*s));
     s->key=dr->depth_surface;
+    s->phys_width=want_pw;
+    s->phys_height=want_ph;
     D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV;hd.NumDescriptors=1;
     HRESULT hr=s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device,&hd,&IID_ID3D12DescriptorHeap,(void**)&s->heap);
     if(FAILED(hr)) { fprintf(stderr,"[depth] DSV allocation failed %08lX\n",(unsigned long)hr);abort(); }
     D3D12_HEAP_PROPERTIES hp={0};hp.Type=D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC rd={0};rd.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    rd.Width=s->key.width;rd.Height=s->key.height;rd.DepthOrArraySize=1;rd.MipLevels=1;
+    rd.Width=want_pw;rd.Height=want_ph;rd.DepthOrArraySize=1;rd.MipLevels=1;
     rd.Format=s->key.format==1 ? DXGI_FORMAT_R16_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
     rd.SampleDesc.Count=1;
     rd.Flags=D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;

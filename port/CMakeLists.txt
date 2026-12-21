@@ -175,7 +175,10 @@ execute_process(COMMAND "${Python3_EXECUTABLE}"
 list(REMOVE_ITEM PORT_PREPARED_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/ppu_loader_compat.cpp")
 list(APPEND PORT_PREPARED_SOURCES "${PPU_LOADER_FAST}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${PORT_SOURCE_DIR}/../scripts/prepare_vm_fastpath.py")
+    "${PORT_SOURCE_DIR}/../scripts/prepare_vm_fastpath.py"
+    "${PORT_SOURCE_DIR}/../scripts/prepare_render_scale.py"
+    "${PORT_SOURCE_DIR}/renderer/surfaces/render_scale.inc"
+    "${PORT_SOURCE_DIR}/checks/render_scale_gpu.inc")
 set_source_files_properties("${PPU_LOADER_FAST}" PROPERTIES
     COMPILE_OPTIONS "-O2")
 add_executable(${PROJECT_NAME}

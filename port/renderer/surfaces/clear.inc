@@ -85,7 +85,8 @@ static void port_masked_clear(const D3D12DrawRecord* dr,D3D12_CPU_DESCRIPTOR_HAN
                               u32 width,u32 height,DXGI_FORMAT color,DXGI_FORMAT depth,
                               unsigned mask,unsigned write_depth,unsigned stencil)
 {
-    D3D12_RECT rect=port_draw_scissor(dr,width,height);
+    u32 phys_w=port_scale_dim(width),phys_h=port_scale_dim(height);
+    D3D12_RECT rect=port_draw_scissor_scaled(dr,width,height,phys_w,phys_h);
     if(rect.left>=rect.right || rect.top>=rect.bottom)return;
     ID3D12PipelineState* pso=port_clear_pipeline(color,depth,mask,write_depth,stencil);
     ID3D12GraphicsCommandList* list=s_d3d.cmd_list;
@@ -96,7 +97,7 @@ static void port_masked_clear(const D3D12DrawRecord* dr,D3D12_CPU_DESCRIPTOR_HAN
     list->lpVtbl->OMSetStencilRef(list,dr->clear_stencil);
     if(color!=DXGI_FORMAT_UNKNOWN)list->lpVtbl->OMSetRenderTargets(list,1,&view,FALSE,NULL);
     else list->lpVtbl->OMSetRenderTargets(list,0,NULL,FALSE,&view);
-    D3D12_VIEWPORT vp={0,0,(float)width,(float)height,0,1};
+    D3D12_VIEWPORT vp={0,0,(float)phys_w,(float)phys_h,0,1};
     list->lpVtbl->RSSetViewports(list,1,&vp);list->lpVtbl->RSSetScissorRects(list,1,&rect);
     list->lpVtbl->IASetPrimitiveTopology(list,D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     list->lpVtbl->DrawInstanced(list,3,1,0,0);
@@ -106,7 +107,8 @@ static void port_clear_color_view(const D3D12DrawRecord* dr,D3D12_CPU_DESCRIPTOR
                                   u32 width,u32 height,DXGI_FORMAT format)
 {
     unsigned mask=(dr->clear_flags>>4)&15;
-    D3D12_RECT rect=port_draw_scissor(dr,width,height);
+    u32 phys_w=port_scale_dim(width),phys_h=port_scale_dim(height);
+    D3D12_RECT rect=port_draw_scissor_scaled(dr,width,height,phys_w,phys_h);
     if(!mask || rect.left>=rect.right || rect.top>=rect.bottom)return;
     if(mask==15)s_d3d.cmd_list->lpVtbl->ClearRenderTargetView(s_d3d.cmd_list,view,dr->cc,1,&rect);
     else port_masked_clear(dr,view,width,height,format,DXGI_FORMAT_UNKNOWN,mask,0,0);
@@ -117,7 +119,8 @@ static void port_clear_depth_view(const D3D12DrawRecord* dr,D3D12_CPU_DESCRIPTOR
     UINT flags=port_depth_clear_flags(dr);
     unsigned stencil=(flags&D3D12_CLEAR_FLAG_STENCIL)?dr->clear_stencil_mask:0;
     if(!stencil)flags&=~D3D12_CLEAR_FLAG_STENCIL;
-    D3D12_RECT rect=port_draw_scissor(dr,dr->depth_surface.width,dr->depth_surface.height);
+    u32 phys_w=port_scale_dim(dr->depth_surface.width),phys_h=port_scale_dim(dr->depth_surface.height);
+    D3D12_RECT rect=port_draw_scissor_scaled(dr,dr->depth_surface.width,dr->depth_surface.height,phys_w,phys_h);
     if(!flags || rect.left>=rect.right || rect.top>=rect.bottom)return;
     if(stencil && stencil!=255) {
         port_masked_clear(dr,view,dr->depth_surface.width,dr->depth_surface.height,
