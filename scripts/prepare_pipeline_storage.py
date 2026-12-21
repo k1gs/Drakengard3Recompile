@@ -606,6 +606,8 @@ static void port_reserve_fp_slot(void)
     s_d3d.vp_fp=entries;s_d3d.vp_fp_capacity=capacity;
 }
 
+static void port_pso_hash_release(void);
+
 static void port_release_fp_cache(void)
 {
     if(perf_on()) {
@@ -626,6 +628,7 @@ static void port_release_fp_cache(void)
     }
     free(s_d3d.vp_fp);s_d3d.vp_fp=NULL;
     s_d3d.vp_fp_n=0;s_d3d.vp_fp_capacity=0;
+    port_pso_hash_release();
 }
 
 static ID3D12PipelineState* port_find_fp_pso(''')
@@ -1168,7 +1171,7 @@ int port_check_pipeline_cache(void)''')
     /* More unique states than the old 256-entry FIFO can retain. Check every
      * identity again after each growth, using the production lookup. */
     VPFPEntry template=s_d3d.vp_fp[0];
-    memset(&s_d3d.vp_fp[0],0,sizeof(VPFPEntry));s_d3d.vp_fp_n=0;
+    memset(&s_d3d.vp_fp[0],0,sizeof(VPFPEntry));s_d3d.vp_fp_n=0;port_pso_hash_reset();
     for(unsigned i=0;i<1025;i++) {
         port_reserve_fp_slot();key=template;key.ucode_hash=i;
         key.pso=(ID3D12PipelineState*)(uintptr_t)(0x1000u+i);

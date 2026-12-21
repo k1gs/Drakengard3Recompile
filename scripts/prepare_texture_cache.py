@@ -12,6 +12,9 @@ def prepare(text):
          '    u64 last_used;      /* host cache access order; never guest time */\n'
          '    u64 last_ticket;    /* last GPU fence ticket that referenced this slot */\n'
          '    size_t retained_bytes; /* source snapshot and both D3D12 allocations */\n'
+         '    int hash_next;\n'
+         '    u32 hash;\n'
+         '    int hashed;\n'
          '    u32 csum;           /* sparse checksum of the source bytes last uploaded */')
 
     once('VPTexSlot             vp_tex[VP_TEX_SLOTS];', 'VPTexSlot*            vp_tex;\n    unsigned             vp_tex_capacity;')
@@ -40,6 +43,58 @@ static unsigned s_port_texture_evictions;
 
 /* Retention across submissions. A single live submission may need more. */
 #define PORT_TEXTURE_CACHE_BYTES (256ull * 1024 * 1024)
+#define PORT_TEXTURE_HASH_BUCKETS 4096u
+static int s_port_tex_buckets[PORT_TEXTURE_HASH_BUCKETS];
+static int s_port_tex_hash_ready;
+
+static void port_texture_hash_init(void)
+{
+    if (s_port_tex_hash_ready) return;
+    for (unsigned i = 0; i < PORT_TEXTURE_HASH_BUCKETS; ++i)
+        s_port_tex_buckets[i] = -1;
+    s_port_tex_hash_ready = 1;
+}
+
+static u32 port_texture_key_hash(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 levels, u32 pitch)
+{
+    u32 hash = 2166136261u;
+    const u32 fields[7] = { off, w, h, fmt, (u32)cube, levels, pitch };
+    for (unsigned i = 0; i < 7; ++i) {
+        hash ^= fields[i];
+        hash *= 16777619u;
+    }
+    return hash ^ (hash >> 16);
+}
+
+static void port_texture_hash_unlink(int idx)
+{
+    if (!s_port_tex_hash_ready || !s_d3d.vp_tex || idx < 0 || (unsigned)idx >= s_d3d.vp_tex_capacity)
+        return;
+    VPTexSlot* slot = &s_d3d.vp_tex[idx];
+    if (!slot->hashed) return;
+    int* cur = &s_port_tex_buckets[slot->hash & (PORT_TEXTURE_HASH_BUCKETS - 1u)];
+    while (*cur >= 0) {
+        if (*cur == idx) {
+            *cur = slot->hash_next;
+            break;
+        }
+        cur = &s_d3d.vp_tex[*cur].hash_next;
+    }
+    slot->hash_next = -1;
+    slot->hashed = 0;
+}
+
+static void port_texture_hash_insert(int idx, u32 hash)
+{
+    port_texture_hash_init();
+    VPTexSlot* slot = &s_d3d.vp_tex[idx];
+    if (slot->hashed) port_texture_hash_unlink(idx);
+    const unsigned b = hash & (PORT_TEXTURE_HASH_BUCKETS - 1u);
+    slot->hash = hash;
+    slot->hash_next = s_port_tex_buckets[b];
+    slot->hashed = 1;
+    s_port_tex_buckets[b] = idx;
+}
 
 static void port_texture_touch(VPTexSlot* slot)
 {
@@ -80,6 +135,8 @@ static void port_texture_wait_slot(const VPTexSlot* slot)
 
 static void port_texture_release_slot_storage(VPTexSlot* slot)
 {
+    if (s_d3d.vp_tex && slot >= s_d3d.vp_tex && slot < s_d3d.vp_tex + s_d3d.vp_tex_capacity)
+        port_texture_hash_unlink((int)(slot - s_d3d.vp_tex));
     port_texture_wait_slot(slot);
     if (slot->res) slot->res->lpVtbl->Release(slot->res);
     if (slot->up) slot->up->lpVtbl->Release(slot->up);

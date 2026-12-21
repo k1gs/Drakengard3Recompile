@@ -20,7 +20,10 @@ def workload(text):
     uint64_t fp = spu_workload_fingerprint(image, image_size);'''
     text = once(text, job_lookup, job_lookup.replace('spu_workload_fingerprint(',
                                                      'port_spu_image_fingerprint('))
-    text = once(text, '} spu_async_job;', '    uint8_t taskinfo[48];\n} spu_async_job;')
+    text = once(text, 'typedef struct {\n    const uint8_t*      image;',
+        'typedef struct spu_async_job {\n    const uint8_t*      image;')
+    text = once(text, '} spu_async_job;',
+        '    uint8_t taskinfo[48];\n    uint8_t from_pool;\n    struct spu_async_job* pool_next;\n} spu_async_job;')
     text = once(text, 'static void ts_unlock(void) { InterlockedExchange(&s_ts_lock, 0); }',
         'static void ts_unlock(void) { InterlockedExchange(&s_ts_lock, 0); }\n'
         'void port_taskset_lock(void) { ts_lock(); }\nvoid port_taskset_unlock(void) { ts_unlock(); }')
@@ -86,8 +89,240 @@ def workload(text):
         '                    spurs_pm_build_context(ls, j->taskset_ea, j->taskid, 0, 0);\n'
         '                    /* Preserve enqueue-time args/ELF/context; keep the builder full LS pattern. */\n'
         '                    memcpy(ls + 0x2780, j->taskinfo, 32);')
-    text = once(text, '    if (!th) { free(j); return 0; }',
-        '    if (!th) { if (taskset_ea) port_task_dispatch_blocker("CreateThread failed"); free(j); return 0; }')
+    # Persistent worker pool & reusable per-worker 256 KiB scratch LS.
+    pool_helpers = r'''
+#ifdef _WIN32
+static _Thread_local unsigned long long s_port_wait_exit_ms;
+static _Thread_local uint8_t* s_port_worker_ls;
+static _Thread_local int s_port_worker_ls_busy;
+static SRWLOCK s_port_pool_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_port_pool_cv = CONDITION_VARIABLE_INIT;
+static spu_async_job* s_port_pool_head;
+static spu_async_job* s_port_pool_tail;
+static spu_async_job* s_port_pool_free;
+static unsigned s_port_pool_queued;
+static unsigned s_port_pool_idle;
+static unsigned s_port_pool_workers;
+static volatile LONG s_port_pool_mode = -1;
+enum { PORT_SPURS_POOL_MAX_WORKERS = 128u };
+
+static int port_spurs_pool_enabled(void)
+{
+    LONG m = s_port_pool_mode;
+    if (m < 0) {
+        const char* e = getenv("PORT_SPURS_WORKER_POOL");
+        m = (!e || !*e || strcmp(e, "0") != 0) ? 1 : 0;
+        InterlockedExchange(&s_port_pool_mode, m);
+    }
+    return m != 0;
+}
+
+static spu_async_job* port_spu_alloc_job(void)
+{
+    if (!port_spurs_pool_enabled())
+        return (spu_async_job*)malloc(sizeof(spu_async_job));
+    AcquireSRWLockExclusive(&s_port_pool_lock);
+    spu_async_job* j = s_port_pool_free;
+    if (j) s_port_pool_free = j->pool_next;
+    ReleaseSRWLockExclusive(&s_port_pool_lock);
+    if (!j) j = (spu_async_job*)malloc(sizeof(spu_async_job));
+    if (j) {
+        j->from_pool = 1;
+        j->pool_next = NULL;
+    }
+    return j;
+}
+
+static void port_spu_free_job(spu_async_job* j)
+{
+    if (!j) return;
+    if (!j->from_pool) {
+        free(j);
+        return;
+    }
+    AcquireSRWLockExclusive(&s_port_pool_lock);
+    j->pool_next = s_port_pool_free;
+    s_port_pool_free = j;
+    ReleaseSRWLockExclusive(&s_port_pool_lock);
+}
+
+static uint8_t* port_spu_alloc_temp_ls(void)
+{
+    if (s_port_worker_ls && !s_port_worker_ls_busy) {
+        s_port_worker_ls_busy = 1;
+        memset(s_port_worker_ls, 0, SPU_LS_SIZE);
+        return s_port_worker_ls;
+    }
+    return (uint8_t*)calloc(1, SPU_LS_SIZE);
+}
+
+static void port_spu_free_temp_ls(uint8_t* ls)
+{
+    if (!ls) return;
+    if (ls == s_port_worker_ls) {
+        s_port_worker_ls_busy = 0;
+        return;
+    }
+    free(ls);
+}
+
+static void spu_async_run(spu_async_job* j);
+
+static DWORD WINAPI port_spu_pool_worker(LPVOID unused)
+{
+    (void)unused;
+    { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
+    ULONG_PTR stack_lo = 0, stack_hi = 0;
+    GetCurrentThreadStackLimits(&stack_lo, &stack_hi);
+    s_port_worker_ls = (uint8_t*)malloc(SPU_LS_SIZE);
+    s_port_worker_ls_busy = 0;
+    extern void spu_coh_forget_range(uintptr_t, uintptr_t);
+    for (;;) {
+        AcquireSRWLockExclusive(&s_port_pool_lock);
+        while (!s_port_pool_head) {
+            s_port_pool_idle++;
+            SleepConditionVariableSRW(&s_port_pool_cv, &s_port_pool_lock, INFINITE, 0);
+            s_port_pool_idle--;
+        }
+        spu_async_job* j = s_port_pool_head;
+        s_port_pool_head = j->pool_next;
+        if (!s_port_pool_head) s_port_pool_tail = NULL;
+        s_port_pool_queued--;
+        ReleaseSRWLockExclusive(&s_port_pool_lock);
+        j->pool_next = NULL;
+        spu_async_run(j);
+        s_port_wait_exit_ms = 0;
+        spu_coh_forget_range((uintptr_t)stack_lo, (uintptr_t)stack_hi);
+    }
+}
+
+static int port_spu_pool_submit(spu_async_job* j)
+{
+    if (!port_spurs_pool_enabled()) {
+        j->from_pool = 0;
+        HANDLE th = CreateThread(NULL, 256u << 20, spu_async_thread, j,
+                                 STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (!th) return 0;
+        CloseHandle(th);
+        return 1;
+    }
+    int spawn = 0;
+    int overflow = 0;
+    AcquireSRWLockExclusive(&s_port_pool_lock);
+    if (s_port_pool_idle == 0 && s_port_pool_workers >= PORT_SPURS_POOL_MAX_WORKERS) {
+        overflow = 1;
+    } else {
+        j->from_pool = 1;
+        j->pool_next = NULL;
+        if (s_port_pool_tail) s_port_pool_tail->pool_next = j;
+        else s_port_pool_head = j;
+        s_port_pool_tail = j;
+        s_port_pool_queued++;
+        if (s_port_pool_idle < s_port_pool_queued &&
+            s_port_pool_workers < PORT_SPURS_POOL_MAX_WORKERS) {
+            s_port_pool_workers++;
+            spawn = 1;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_port_pool_lock);
+    if (overflow) {
+        j->from_pool = 0;
+        HANDLE th = CreateThread(NULL, 256u << 20, spu_async_thread, j,
+                                 STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (!th) return 0;
+        CloseHandle(th);
+        return 1;
+    }
+    WakeConditionVariable(&s_port_pool_cv);
+    if (spawn) {
+        HANDLE th = CreateThread(NULL, 256u << 20, port_spu_pool_worker, NULL,
+                                 STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (!th) {
+            int empty_pool = 0;
+            AcquireSRWLockExclusive(&s_port_pool_lock);
+            s_port_pool_workers--;
+            if (s_port_pool_workers == 0 && s_port_pool_head) {
+                /* Remove unserviced job if this was the sole worker attempt. */
+                spu_async_job* prev = NULL;
+                spu_async_job* cur = s_port_pool_head;
+                while (cur && cur != j) { prev = cur; cur = cur->pool_next; }
+                if (cur == j) {
+                    if (prev) prev->pool_next = j->pool_next;
+                    else s_port_pool_head = j->pool_next;
+                    if (s_port_pool_tail == j) s_port_pool_tail = prev;
+                    s_port_pool_queued--;
+                    j->pool_next = NULL;
+                    empty_pool = 1;
+                }
+            }
+            ReleaseSRWLockExclusive(&s_port_pool_lock);
+            if (empty_pool) return 0;
+        } else {
+            CloseHandle(th);
+        }
+    }
+    return 1;
+}
+#endif
+'''
+    text = once(text, 'static void spu_async_run(spu_async_job* j)\n{',
+        'static DWORD WINAPI spu_async_thread(LPVOID p);\n' + pool_helpers +
+        '\nstatic void spu_async_run(spu_async_job* j)\n{')
+    text = once(text, '    } else {\n        ls = (uint8_t*)calloc(1, SPU_LS_SIZE);\n    }',
+        '    } else {\n#ifdef _WIN32\n        ls = port_spu_alloc_temp_ls();\n#else\n        ls = (uint8_t*)calloc(1, SPU_LS_SIZE);\n#endif\n    }')
+    text = once(text, '                free(ls); free(j); return;',
+        '#ifdef _WIN32\n                port_spu_free_temp_ls(ls); port_spu_free_job(j); return;\n#else\n                free(ls); free(j); return;\n#endif')
+    text = once(text, '        if (!ts_slot) free(ls);',
+        '#ifdef _WIN32\n        if (!ts_slot) port_spu_free_temp_ls(ls);\n#else\n        if (!ts_slot) free(ls);\n#endif')
+    text = once(text, '    free(j);\n}',
+        '#ifdef _WIN32\n    port_spu_free_job(j);\n#else\n    free(j);\n#endif\n}')
+    text = once(text, '    spu_async_job* j = (spu_async_job*)malloc(sizeof(*j));',
+        '#ifdef _WIN32\n    spu_async_job* j = port_spu_alloc_job();\n#else\n    spu_async_job* j = (spu_async_job*)malloc(sizeof(*j));\n#endif')
+    text = once(text, '    HANDLE th = CreateThread(NULL, 256u << 20, spu_async_thread, j,\n'
+                      '                             STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);\n'
+                      '    if (!th) { free(j); return 0; }\n'
+                      '    CloseHandle(th);   /* detached */',
+        '    if (!port_spu_pool_submit(j)) {\n'
+        '        if (taskset_ea) port_task_dispatch_blocker("SPURS worker dispatch failed");\n'
+        '        port_spu_free_job(j);\n'
+        '        return 0;\n'
+        '    }')
+    text = once(text, '    static _Thread_local unsigned long long s_wait_exit_ms;',
+        '    /* Reuse file-scope TLS stamped/cleared on worker thread job boundary. */')
+    text = text.replace('s_wait_exit_ms', 's_port_wait_exit_ms')
+    # Gate per-task hot-path log storms behind ps3_log_verbose().
+    text = once(text,
+        '        fprintf(stderr, "[taskset] start task %u of taskset 0x%08X elf=0x%08X "\n'
+        '                        "(after task %u exited)\\n", t, taskset_ea, elf, done_task);',
+        '        if (ps3_log_verbose())\n'
+        '            fprintf(stderr, "[taskset] start task %u of taskset 0x%08X elf=0x%08X "\n'
+        '                            "(after task %u exited)\\n", t, taskset_ea, elf, done_task);')
+    text = once(text,
+        '                    fprintf(stderr, "[taskset] built SpursTasksetContext image=%d "\n'
+        '                            "taskset=0x%08X task=%u\\n", j->image_id,\n'
+        '                            j->taskset_ea, j->taskid); fflush(stderr);',
+        '                    if (ps3_log_verbose()) {\n'
+        '                        fprintf(stderr, "[taskset] built SpursTasksetContext image=%d "\n'
+        '                                "taskset=0x%08X task=%u\\n", j->image_id,\n'
+        '                                j->taskset_ea, j->taskid); fflush(stderr);\n'
+        '                    }')
+    text = once(text,
+        '            fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "\n'
+        '                    "(job ran to completion, did not loop)\\n", j->image_id, rc);',
+        '            if (ps3_log_verbose())\n'
+        '                fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "\n'
+        '                        "(job ran to completion, did not loop)\\n", j->image_id, rc);')
+    text = once(text,
+        '    fprintf(stderr,\n'
+        '        "[spu_workload] dispatch HIT (async) fp=0x%016llX args=0x%08X image=%d -> spawning thread\\n",\n'
+        '        (unsigned long long)fp, args_ea, image_id);',
+        '    if (ps3_log_verbose())\n'
+        '        fprintf(stderr,\n'
+        '            "[spu_workload] dispatch HIT (async) fp=0x%016llX args=0x%08X image=%d -> spawning thread\\n",\n'
+        '            (unsigned long long)fp, args_ea, image_id);')
+    # Also free leaked j on the already-running task slot path (uses pool free).
+    text = once(text, 'if (run[taskid/8] & mask) { free(j); return 1; }',
+        'if (run[taskid/8] & mask) {\n#ifdef _WIN32\n            port_spu_free_job(j);\n#else\n            free(j);\n#endif\n            return 1;\n        }')
     text += '''
 /* Task callers hold the taskset lock through slot allocation and enqueue. */
 int port_dispatch_task_locked(const uint8_t* image, uint32_t size, uint32_t args,
@@ -202,7 +437,16 @@ def prepare_spurs(sdk, output):
         '                if(getenv("PORT_JC_TRACE")) fprintf(stderr,"[JC] END chain=%08X pc=%08X jobs=%d reread=%016llX\\n",\n'
         '                    jc_ea,pc,jobs,(unsigned long long)vm_read64(pc));\n'
         '                if(port_jc_end_hook) port_jc_end_hook(jc_ea,pc);\n'
-        '                printf("[cellSpurs] chain 0x%08X: END after %d job(s)\\n", jc_ea, jobs);')
+        '                if (ps3_log_verbose()) printf("[cellSpurs] chain 0x%08X: END after %d job(s)\\n", jc_ea, jobs);')
+    text = once(text,
+        '            printf("[cellSpurs] CreateTask(id=%u, entry=%p, arg=%08X %08X %08X %08X"\n'
+        '                   " ctx=0x%08X lsp=%08X %08X %08X %08X)\\n",',
+        '            if (ps3_log_verbose())\n'
+        '                printf("[cellSpurs] CreateTask(id=%u, entry=%p, arg=%08X %08X %08X %08X"\n'
+        '                       " ctx=0x%08X lsp=%08X %08X %08X %08X)\\n",')
+    text = once(text,
+        '    printf("[cellSpurs] _SendSignal(taskset=0x%08X id=%u)\\n", taskset_ea, taskId);',
+        '    if (ps3_log_verbose()) printf("[cellSpurs] _SendSignal(taskset=0x%08X id=%u)\\n", taskset_ea, taskId);')
     text=prepare_jobchains(text)
     text = once(text, '                    spu_workload_dispatch_async(host_elf, (uint32_t)sz,\n                                                (uint32_t)(uintptr_t)context);',
         '                    if (!port_dispatch_task_locked(host_elf, (uint32_t)sz,\n'

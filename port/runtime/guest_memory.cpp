@@ -19,10 +19,8 @@ namespace
 // Remember a write after Windows clears its bit, so every such entry sees it.
 constexpr uint64_t address_limit = UINT64_C(1) << 32;
 constexpr size_t page_size = 4096;
-constexpr size_t region_size = 64 * 1024;
 constexpr size_t query_pages = 1024;
 uint64_t page_writes[address_limit / page_size];
-uint64_t region_writes[address_limit / region_size];
 uint64_t latest_write = 1;
 DWORD watched_page_size;
 
@@ -61,28 +59,12 @@ bool drain_write_watch(uint32_t ea, size_t bytes)
                 const size_t offset = static_cast<size_t>(static_cast<uint8_t *>(written[i]) - vm_base);
                 const size_t pg = offset / page_size;
                 page_writes[pg] = latest_write;
-                region_writes[offset / region_size] = latest_write;
             }
         }
         page += length;
     }
     return true;
 }
-}
-
-// The D3D12 submission thread is the only reader/resetter of these write bits.
-// PPU, SPU and RSX writers continue to write directly to the flat mapping.
-// Zero requests an exact byte comparison instead.
-extern "C" uint64_t port_texture_source_version(uint32_t ea, size_t bytes)
-{
-    if (bytes < region_size || !drain_write_watch(ea, bytes))
-        return 0;
-
-    const uint64_t end = uint64_t(ea) + bytes;
-    uint64_t version = 1;
-    for (size_t i = ea / region_size; i <= (end - 1) / region_size; ++i)
-        version = (std::max)(version, region_writes[i]);
-    return version;
 }
 
 // Unified 4 KiB page version for vertex/index caches sharing the same write-watch
@@ -99,6 +81,15 @@ extern "C" uint64_t port_guest_range_version(uint32_t ea, size_t bytes)
     for (size_t p = first_page; p <= last_page; ++p)
         version = (std::max)(version, page_writes[p]);
     return version;
+}
+
+// The D3D12 submission thread is the only reader/resetter of these write bits.
+// PPU, SPU and RSX writers continue to write directly to the flat mapping.
+// Delegate all texture sizes to the unified 4 KiB page tracker so textures
+// smaller than 64 KiB also avoid repeated full memcmp scans.
+extern "C" uint64_t port_texture_source_version(uint32_t ea, size_t bytes)
+{
+    return port_guest_range_version(ea, bytes);
 }
 
 static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS *ep)
@@ -124,7 +115,7 @@ bool port_allocate_guest_vm(void)
     GetSystemInfo(&info);
     const char *setting = std::getenv("PORT_TEXTURE_WRITE_WATCH");
     if ((!setting || std::strcmp(setting, "0") != 0) && info.dwPageSize &&
-        region_size % info.dwPageSize == 0)
+        page_size % info.dwPageSize == 0)
     {
         vm_base = static_cast<uint8_t *>(VirtualAlloc(nullptr, kGuestVmSize,
             MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE));

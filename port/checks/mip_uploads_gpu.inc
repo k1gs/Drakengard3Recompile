@@ -98,11 +98,13 @@ int port_check_mip_uploads_gpu(void)
         {0xA1,7,3,12,1,60,60,{0,36,48}},
         {0x88,4,4,0,6,128,48,{0,16,32}},
         {0xA4,4,2,12,1,48,48,{0,24,36}},
-        {0x85,4,4,0,6,128,84,{0,64,80}}
+        {0x85,4,4,0,6,128,84,{0,64,80}},
+        {0xBE,4,2,24,1,96,96,{0,48,72}},
+        {0xBA,4,2,32,1,128,128,{0,64,96}}
     };
     struct Record {int slot;unsigned test,mutation,levels;u32 first;};
     struct TextureVersionView views[version_views];
-    struct Record records[13 + version_views];unsigned record_count=0,total_subs=0;
+    struct Record records[15 + version_views];unsigned record_count=0,total_subs=0;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[216];UINT64 total=0;
 #define MIP_TRY(call) do {hr=(call);if(FAILED(hr)) goto cleanup;} while(0)
     hr=D3D12CreateDevice(NULL,D3D_FEATURE_LEVEL_11_0,&IID_ID3D12Device,(void**)&device);
@@ -132,7 +134,7 @@ int port_check_mip_uploads_gpu(void)
                 unsigned bytes=base==0x86?8:16;
                 for(unsigned b=0;b<bytes;b++) p[b]=(u8)(test*13+face*19+mip*31+b);
             } else for(u32 y=0;y<h;y++) for(u32 x=0;x<w;x++) {
-                u32 bpp=base==0x81?1:base==0x84?2:4;
+                u32 bpp=base==0x81?1:base==0x84?2:base==0x9A?8:4;
                 /* Independent small Morton index: pair x/y low bits then
                  * x's second bit. All swizzled goldens are 4x2 or 4x4. */
                 u32 index=(x&1)|((y&1)<<1)|((x&2)<<1)|((y&2)<<2);
@@ -141,7 +143,10 @@ int port_check_mip_uploads_gpu(void)
                 u8* pixel=(c->fmt&0x20)?p+y*c->pitch+x*bpp:p+index*bpp;
                 if(base==0x81) pixel[0]=(u8)(mip*60+x+y);
                 else if(base==0x84) {u16 color=mip==0?0xF800:mip==1?0x07E0:0x001F;pixel[0]=(u8)(color>>8);pixel[1]=(u8)color;}
-                else {pixel[0]=255;pixel[1]=(u8)(mip*60+x);pixel[2]=(u8)(face*30+y);pixel[3]=17;}
+                else if(base==0x9A) {
+                    const u16 vals[4]={(u16)(0x3C00u+mip*0x0100u+x),(u16)(0x4000u+y),(u16)(0x3800u+x+y),0x3C00u};
+                    for(unsigned ch=0;ch<4;ch++){pixel[ch*2]=(u8)(vals[ch]>>8);pixel[ch*2+1]=(u8)vals[ch];}
+                } else {pixel[0]=base==0x9E?17:255;pixel[1]=(u8)(mip*60+x);pixel[2]=(u8)(face*30+y);pixel[3]=17;}
             }
         }
         int slot=vp_upload_tex_slot(ea,c->w,c->h,c->fmt,c->faces==6,3,c->pitch);
@@ -241,10 +246,14 @@ int port_check_mip_uploads_gpu(void)
                 unsigned size=base==0x86?8:16;
                 for(unsigned b=0;b<size;b++) if(bytes[b]!=(u8)(rec->test*13+face*19+mip*31+b)) valid=0;
             } else for(u32 y=0;y<h;y++) for(u32 x=0;x<w;x++) {
-                u8* p=bytes+y*f->Footprint.RowPitch+x*(base==0x81?1:4);
+                u8* p=bytes+y*f->Footprint.RowPitch+x*(base==0x81?1:base==0x9A?8:4);
                 if(base==0x81) {if(p[0]!=(u8)(mip*60+x+y))valid=0;}
                 else if(base==0x84) {if(p[0]!=(mip==0?255:0) || p[1]!=(mip==1?255:0) || p[2]!=(mip==2?255:0) || p[3]!=255)valid=0;}
-                else {
+                else if(base==0x9A) {
+                    const u16 vals[4]={(u16)(0x3C00u+mip*0x0100u+x),(u16)(0x4000u+y),(u16)(0x3800u+x+y),0x3C00u};
+                    u16 got[4];memcpy(got,p,sizeof(got));
+                    if(memcmp(got,vals,sizeof(got))!=0) valid=0;
+                } else {
                     u8 red=(u8)(mip*60+x);if(rec->mutation && mip==2)red^=0x3F;
                     if(p[0]!=red || p[1]!=(u8)(face*30+y) || p[2]!=17 || p[3]!=255)valid=0;
                 }

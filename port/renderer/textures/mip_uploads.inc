@@ -128,7 +128,9 @@ static int vp_upload_tex_slot(u32 off,u32 w,u32 h,u32 fmt,int cube,u32 mips,u32 
         s_port_texture_profile.watch_seconds += perf_now() - lookup_started;
     }
     int slot=-1;
-    for(unsigned i=0;i<s_d3d.vp_tex_capacity;i++) {
+    port_texture_hash_init();
+    const u32 key_hash = port_texture_key_hash(off, w, h, fmt, cube, count, pitch);
+    for(int i=s_port_tex_buckets[key_hash & (PORT_TEXTURE_HASH_BUCKETS - 1u)];i>=0;i=s_d3d.vp_tex[i].hash_next) {
         VPTexSlot* c=&s_d3d.vp_tex[i];
         if(!port_mip_key_equal(c,off,w,h,fmt,cube,count,pitch)) continue;
         const int comparable = !nocache && c->source_size == (size_t)span && c->source_bytes;
@@ -153,10 +155,10 @@ static int vp_upload_tex_slot(u32 off,u32 w,u32 h,u32 fmt,int cube,u32 mips,u32 
             }
             c->used = 1;
             port_texture_touch(c);
-            return (int)i;
+            return i;
         }
         /* A descriptor already recorded in this batch keeps its old resource. */
-        if (!c->used && slot < 0) slot = (int)i;
+        if (!c->used && slot < 0) slot = i;
     }
     if (profile) {
         ++s_port_texture_profile.misses;
@@ -245,6 +247,7 @@ static int vp_upload_tex_slot(u32 off,u32 w,u32 h,u32 fmt,int cube,u32 mips,u32 
     t->off=t->key=off;t->w=w;t->h=h;t->fmt=fmt;t->cube=cube;t->mip_levels=count;t->source_pitch=pitch;
     t->source_size=(size_t)span;t->used=1;port_texture_touch(t);
     t->source_version = version;
+    port_texture_hash_insert(slot, key_hash);
     port_texture_trim(PORT_TEXTURE_CACHE_BYTES);
     static int trace=-1;static unsigned traces;
     if(trace<0) trace=getenv("PORT_MIP_TRACE")?1:0;
@@ -283,4 +286,5 @@ static void port_mip_release_cache(void)
         port_texture_release_slot_storage(t);
     }
     free(s_d3d.vp_tex);s_d3d.vp_tex=NULL;s_d3d.vp_tex_capacity=0;
+    s_port_tex_hash_ready=0;
 }
