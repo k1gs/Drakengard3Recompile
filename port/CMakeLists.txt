@@ -164,6 +164,20 @@ set(PORT_PREPARED_SOURCES
     "${CMAKE_CURRENT_BINARY_DIR}/rsx_vp_decompiler_compat.c"
     "${CMAKE_CURRENT_BINARY_DIR}/rsx_commands_compat.c"
 )
+# Build459: generate fast-path ppu_loader_fast_compat.cpp without editing
+# third_party/ps3recomp or scripts/prepare_runtime.py.
+set(PPU_LOADER_FAST "${CMAKE_CURRENT_BINARY_DIR}/ppu_loader_fast_compat.cpp")
+execute_process(COMMAND "${Python3_EXECUTABLE}"
+    "${PORT_SOURCE_DIR}/../scripts/prepare_vm_fastpath.py"
+    --in "${CMAKE_CURRENT_BINARY_DIR}/ppu_loader_compat.cpp"
+    --out "${PPU_LOADER_FAST}"
+    COMMAND_ERROR_IS_FATAL ANY)
+list(REMOVE_ITEM PORT_PREPARED_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/ppu_loader_compat.cpp")
+list(APPEND PORT_PREPARED_SOURCES "${PPU_LOADER_FAST}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${PORT_SOURCE_DIR}/../scripts/prepare_vm_fastpath.py")
+set_source_files_properties("${PPU_LOADER_FAST}" PROPERTIES
+    COMPILE_OPTIONS "-O2")
 add_executable(${PROJECT_NAME}
     main.cpp
     ${PORT_RUNTIME_SOURCES}
